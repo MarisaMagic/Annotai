@@ -4,6 +4,12 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $checkout = Join-Path $root 'opencode'
 $sha = 'a448ad5c1c124f63b3395a2099a9f19269282247'
+if (-not (Test-Path -LiteralPath (Join-Path $checkout '.git')) -and (Test-Path -LiteralPath (Join-Path $root '.gitmodules'))) {
+    $entry = & git -C $root ls-files --stage -- opencode
+    if ($LASTEXITCODE -ne 0 -or $entry -notmatch '^160000 ') { throw 'Source submodule is not recorded in the parent repository index.' }
+    & git -C $root submodule update --init -- opencode
+    if ($LASTEXITCODE -ne 0) { throw 'Source submodule initialization failed. Check GitHub access; upstream fallback would lose the Annotai changes.' }
+}
 if (Test-Path -LiteralPath (Join-Path $checkout '.git')) {
     $current = & git -C $checkout rev-parse HEAD
     if ($LASTEXITCODE -ne 0) { throw 'Existing source repository cannot be read.' }

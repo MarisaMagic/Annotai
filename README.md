@@ -11,13 +11,13 @@
 - 私有后端：与桌面基线一致的 `2.6.4` CLI 副本
 - 本地源码分支：`annotai/dev`
 
-外层仓库保存启动、构建及验收脚本；`opencode/` 是单独的上游源码仓库，不会被外层 Git 提交。后续请为两个仓库分别配置自己的远程地址。
+GitHub 仓库：<https://github.com/MarisaMagic/Annotai>。`annotai/dev` 保存启动、构建及验收脚本；`annotai/source` 保存基于上游的 Annotai 源码。外层通过 `opencode/` Git 子模块记录精确源码提交。当前没有 `main` 或单独名为 `dev` 的分支，后续同步方式见 [GitHub 工作流](docs/github-workflow.md)。
 
 ## 目录
 
 ```text
 Annotai/
-  opencode/          # 上游源码，独立 Git 仓库
+  opencode/          # Annotai 源码子模块，对应 annotai/source 分支
   scripts/           # 安装、编译、启动、停止及验收
   tests/             # 启动器隔离行为检查（不放进上游 desktop 工作区）
   docs/              # 实施记录
@@ -28,7 +28,14 @@ Annotai/
 
 ## 初始化
 
-以下命令在当前目录执行，兼容 Windows PowerShell 5.1：
+首次获取项目请递归克隆；GitHub 的 ZIP 下载不包含子模块源码：
+
+```powershell
+git clone --recurse-submodules --branch annotai/dev https://github.com/MarisaMagic/Annotai.git
+cd Annotai
+```
+
+以下命令在当前目录执行，兼容 Windows PowerShell 5.1；如果克隆时没有初始化子模块，安装脚本会补齐：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1
@@ -55,6 +62,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1
 ```
 
 也可双击 `Start-Annotai.cmd`。此入口只运行已经构建的桌面端，不在后台偷偷下载或编译。`scripts/dev.ps1 -Build` 可先构建再启动。
+
+运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/create-shortcut.ps1`，可在桌面创建带 Annotai 图标的快捷方式；它仍指向 `Start-Annotai.cmd`，保留完整的隔离环境。
 
 启动器使用自己的 `127.0.0.1:28994` 服务，并显式向桌面传递 `--server`。该端口被占用时直接报错，可通过 `-Port 28996` 指定另一个端口。它不会连接已有服务，不会自动回退到官方服务。
 
@@ -115,7 +124,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop.ps1
 - Office 预览和性能监视器等默认可选功能没有启用，以减少首次编译开销。
 - Windows 上游 debug 版的内置网页浏览器默认寻找 `127.0.0.1:47981` 的本地 CEF 引擎。当前没有编译/安装该可选引擎，因此内置网页浏览功能尚不可用；不影响已验收的主界面和私有 Agent 服务。后续可按 `opencode/packages/desktop/crates/browser-pane/README.md` 单独配置，不能通过关闭签名或完整性校验解决。
 - 构建保留上游编译警告和 debug 性能/无障碍提示；未执行自动 `cargo fix` 修改上游。
-- 应用标题、Windows 身份与运行数据已独立；界面中的 OpenCode 字标仍保留上游样式，尚未进行业务品牌或图像标注功能开发。
+- 应用图标、新会话像素字标和启动轮廓动画已改为 Annotai，支持亮暗主题；彩蛋入口位于最后一个 `i` 的方点。其他页面仍可能保留上游品牌，图像标注功能尚未开发。
 
 桌面插件通过 Secret Store 保存的秘密在当前阶段仅驻留 Annotai 进程内存，退出后不保留；这是为了避免上游固定的插件 Keyring 名称串用正式版凭据。后端模型登录仍保存在私有后端数据目录，可以正常持久化。
 
@@ -141,4 +150,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-isolation.ps1 
 
 不要直接在普通 shell 运行未经隔离的上游 `dev:desktop`；始终使用这里的 `scripts/dev.ps1`。不要直接运行官方安装包来安装 Annotai，也不要让 Annotai 注册官方 `opencode://` Scheme。
 
-上游许可证为 MIT，保留其许可证与第三方声明。当前尚未配置远程 Fork，也不会自动推送任何代码。
+上游许可证为 MIT，保留其许可证与第三方声明。桌面源码的 `upstream` 指向官方仓库，两个工作区的 `origin` 均指向 Annotai；源码必须显式推送到 `annotai/source`，然后提交外层的子模块指针。具体命令见 [GitHub 工作流](docs/github-workflow.md)。
