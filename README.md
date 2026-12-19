@@ -1,0 +1,125 @@
+# Annotai — 独立的 OpenCode 桌面开发环境
+
+在 Windows 上开发基于 OpenCode 的图像标注应用。本阶段只建立独立的原生桌面开发环境，不实现标注功能。
+
+## 基线
+
+- 上游：<https://github.com/anomalyco/opencode>
+- 固定版本：`v2.6.4`
+- 上游提交：`a448ad5c1c124f63b3395a2099a9f19269282247`
+- 桌面源码：`opencode/packages/desktop`（Rust + Rune）
+- 私有后端：与桌面基线一致的 `2.6.4` CLI 副本
+- 本地源码分支：`annotai/dev`
+
+外层仓库保存启动、构建及验收脚本；`opencode/` 是单独的上游源码仓库，不会被外层 Git 提交。后续请为两个仓库分别配置自己的远程地址。
+
+## 目录
+
+```text
+Annotai/
+  opencode/          # 上游源码，独立 Git 仓库
+  scripts/           # 安装、编译、启动、停止及验收
+  tests/             # 启动器隔离行为检查（不放进上游 desktop 工作区）
+  docs/              # 实施记录
+  .tools/            # 项目内 PowerShell/Bun/Rust，Git 忽略
+  .runtime/          # 私有数据库、配置、认证、缓存，Git 忽略
+  Start-Annotai.cmd
+```
+
+## 初始化
+
+以下命令在当前目录执行，兼容 Windows PowerShell 5.1：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1
+```
+
+没有 MSVC 和 Windows SDK 时，额外运行下面的命令。它会安装微软系统组件并可能触发 UAC；不会安装/替换 OpenCode：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-build-tools.ps1
+```
+
+工具下载均来自官方 HTTPS 地址。PowerShell、Bun 和 OpenCode 发布压缩包验证固定 SHA256；rustup 安装器验证官方校验文件。Bun 固定到 `1.4.4`，安装后检查版本。项目内工具不写入持久 PATH。
+
+需要本机代理时，仅在执行安装/编译命令的终端设置，例如 `$env:HTTPS_PROXY='http://127.0.0.1:7897'`、`$env:HTTP_PROXY=$env:HTTPS_PROXY`。不需要修改 Git 全局设置；代理 URL 不要包含账户密码。
+
+源码初始化会核对精确 Git 提交，已有开发分支必须以该提交为祖先。下载失败时明确报错，不使用未经验证的归档替代 Git 仓库。当前已通过官方仓库克隆成功，不依赖归档。
+
+## 编译和启动
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/doctor.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1
+```
+
+也可双击 `Start-Annotai.cmd`。此入口只运行已经构建的桌面端，不在后台偷偷下载或编译。`scripts/dev.ps1 -Build` 可先构建再启动。
+
+启动器使用自己的 `127.0.0.1:28994` 服务，并显式向桌面传递 `--server`。该端口被占用时直接报错，可通过 `-Port 28996` 指定另一个端口。它不会连接已有服务，不会自动回退到官方服务。
+
+关闭 Annotai 桌面后，启动器会停止自己启动的后端。开发阶段强制关闭启动器可能留下私有后端，此时执行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop.ps1
+```
+
+停止脚本会核对可执行路径和进程启动时间，拒绝终止被复用的 PID。不要使用正式版 `opencode service stop` 管理 Annotai。
+
+## 只运行私有后端
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/serve.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-isolation.ps1 -RequireRunning
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop.ps1
+```
+
+私有 API 认证密码随机生成，保存在 `.runtime/state/server.password`，ACL 仅授权当前用户。不要打印、提交或分享该文件，也不要把密码写到命令行参数。
+
+## 隔离边界
+
+| 资源 | Annotai 策略 |
+|---|---|
+| 桌面设置、窗口、标签、草稿、引擎缓存 | `RUNE_DIRS_ROOT=.runtime/desktop` |
+| Agent 配置 | `.runtime/config/opencode` |
+| 会话、认证及数据库 | `.runtime/data/opencode`，数据库 `annotai.db` |
+| 后台服务状态 | `.runtime/state` |
+| 模型/工具缓存 | `.runtime/cache` |
+| 临时文件 | `.runtime/temp` |
+| 自动发现的用户 Skills/其他配置 | 运行时 HOME/USERPROFILE 指向 `.runtime/home` |
+| 环境凭据 | 子进程使用允许列表，不继承当前 OpenCode 会话、API Key 或内联配置 |
+| 桌面插件 Secret Store | `RUNE_CREDENTIALS=memory`，不访问共享 Windows Credential Manager |
+| CLI | 只允许 `.runtime/bin/opencode.exe`，缺失时不查询 PATH |
+| 服务 | 独立进程、回环地址、独立端口、独立随机密码 |
+| 应用身份 | 构建期设置 `Annotai` / `ai.annotai.desktop` / `annotai://` |
+| 更新 | 私有 CLI 配置 `update: disable`；桌面使用本地非打包构建，不接入官方安装流程 |
+
+源码编译产物仍名为 `opencode-desktop.exe`，位于项目内 Cargo target 目录；这是为保持上游构建约定，并非本机正式版可执行文件。构建时注入独立窗口标题与应用身份，而不是仅靠重命名 exe 隔离。
+
+首次启动应是空白配置，需要在 Annotai 内重新连接模型。可以使用同一个供应商账户，但不要复制正式版数据库。模型调用仍会消耗对应账户额度。
+
+桌面插件通过 Secret Store 保存的秘密在当前阶段仅驻留 Annotai 进程内存，退出后不保留；这是为了避免上游固定的插件 Keyring 名称串用正式版凭据。后端模型登录仍保存在私有后端数据目录，可以正常持久化。
+
+这是同一 Windows 账户下的应用/数据隔离，**不是安全沙箱**。Agent、插件或终端仍能在获得权限后访问该用户可读写的其他文件；显式打开同一项目也会使用该项目配置。机器级组织策略仍适用，不能将其当作隔离脚本要绕过的限制。
+
+## 验收
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/isolation.tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/setup.tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-isolation.ps1 -RequireRunning
+```
+
+隔离检查覆盖真实子进程环境、凭据排除、目录重定向、Windows 参数、初始化幂等、缺失 CLI/端口冲突及拒绝终止无关进程。安装检查验证源码祖先和基线幂等；`check-isolation.ps1` 还检查正在运行的私有服务、认证、监听范围、CLI 实际路径及正式版基线文件哈希。
+
+`tests/runtime-acceptance.ps1` 仅用于首次空白私有后端，会临时创建并删除一条会话，不调用模型。`tests/lifecycle-acceptance.ps1` 必须在 Annotai 停止时运行，检查并发启动及旧启动器退出不会误关新服务。运行时检查会写入 `.runtime/verification`。
+
+`docs/implementation-ledger.md` 记录已完成项目和实际限制。脚本存在或单元检查通过不代表原生桌面已经构建、GUI 已验收；以该记录和实际输出为准。
+
+## 后续开发
+
+所有 Cargo 和上游桌面脚本都从 `opencode/packages/desktop` 工作目录运行。按上游 `AGENTS.md` 约定，桌面工作区不增加自动化测试；用构建、运行和 guardrails 验证。外层启动器的行为检查与该工作区分离。
+
+不要直接在普通 shell 运行未经隔离的上游 `dev:desktop`；始终使用这里的 `scripts/dev.ps1`。不要直接运行官方安装包来安装 Annotai，也不要让 Annotai 注册官方 `opencode://` Scheme。
+
+上游许可证为 MIT，保留其许可证与第三方声明。当前尚未配置远程 Fork，也不会自动推送任何代码。
