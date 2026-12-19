@@ -1,7 +1,7 @@
 //! The new-session page's Easter egg, as Desktop's (`new-session/wordmark*`, `pin-board*`,
 //! `brick-breaker*`, `pin-sound.ts`): something lives in the top counter of the wordmark's final
 //! "e". Its eyes peek out when the pointer comes near; pulling it out pops every letter into a 3D
-//! board of 800 pins that lean toward the pointer and fly when knocked; dropping the lodger on the
+//! board of pins that lean toward the pointer and fly when knocked; dropping the lodger on the
 //! composer plays Brick Breaker with the pins as bricks; carrying it back into the "e" packs the
 //! board away.
 //!
@@ -20,6 +20,7 @@ pub mod lodger;
 pub mod pins;
 pub mod rng;
 pub mod sound;
+mod brand;
 pub mod view;
 pub mod wordmark;
 
@@ -282,7 +283,7 @@ fn colors(dark: bool) -> Colors {
         t("background-bg-base", [22.0; 3]),
         t("icon-icon-faint", [92.0; 3]),
         t("icon-icon-muted", [128.0; 3]),
-        t("icon-icon-base", [219.0; 3]),
+        if dark { [66., 224., 194.] } else { [0., 135., 120.] },
         t("orange-500", [255.0, 164.0, 120.0]),
     )
 }
@@ -420,7 +421,7 @@ fn trace(live: &Live, now: f64) {
         let [cx, cy] = d.critter.apply(0.0, 0.0);
         let mut line = format!(
             "{{\"t\":{now:.6},\"state\":\"{:?}\",\"x\":{cx},\"y\":{cy},\"cx\":{},\"cy\":{},\"body\":{},\"eyes\":{},\"pin\":{},\"neck\":{},\"notch\":{},\"letter0\":{},\"letter7\":{},\"flat\":\"{:?}\"",
-            live.state, c.x, c.y, d.body, d.eyes, d.pin, d.neck, d.notch, d.letters[0].0, d.letters[7].0, live.page.flat
+            live.state, c.x, c.y, d.body, d.eyes, d.pin, d.neck, d.notch, d.letters[0].0, d.letters[brand::LAST].0, live.page.flat
         );
         let [poll_us, prepare_us] = COST.with(Cell::get);
         let (heap, footprint) = memory_stats();

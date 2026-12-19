@@ -1,4 +1,4 @@
-//! The lodger in the final "e" (Desktop's `new-session/wordmark.tsx` `mountLodger`): eyes peek out
+//! The lodger in the dot of the final i: eyes peek out
 //! when the pointer comes near; dragging them pulls the lodger and a single corner pin out on a
 //! stretchy neck; pull far enough and the pin sets off the pin board. From its perch beside the
 //! board it can be carried back into the hole, tapped to hop, or dropped on the composer to play.
@@ -13,8 +13,8 @@ use super::wordmark::{self, Event, State};
 use super::{FrameLoop, FrameLoopEvent};
 
 pub const W: f64 = 234.0;
-pub const HOLE: [f64; 2] = [222.0, 15.0];
-pub const REST: [f64; 2] = [222.0, 21.0];
+pub const HOLE: [f64; 2] = [super::brand::CENTERS[super::brand::LAST], 6.0];
+pub const REST: [f64; 2] = [HOLE[0], HOLE[1] + 6.0];
 pub const PIN_SLOT: [f64; 2] = [226.5, 10.5];
 pub const GROUND: f64 = 36.0;
 pub const HOME: f64 = 246.0;
@@ -24,7 +24,7 @@ const HOLE_MAGNET: f64 = 24.0;
 pub const BLINK: f64 = 0.16;
 
 /// Each letter's bottom-centre pivot.
-pub const LETTER_CX: [f64; 8] = [12.0, 42.0, 72.0, 102.0, 132.0, 162.0, 192.0, 222.0];
+pub const LETTER_CX: [f64; 7] = super::brand::CENTERS;
 
 /// Everything the lodger draws, as `render` writes it (`c` in Desktop).
 #[derive(Clone, Copy, Debug)]
@@ -124,7 +124,7 @@ pub enum Ask {
 
 pub struct Lodger {
     pub c: Critter,
-    pub poses: [LetterPose; 8],
+    pub poses: [LetterPose; LETTER_CX.len()],
     pub pointer: Pointer,
     /// Squash and stretch on landings: when and how hard (`impacts`).
     pub impacts: VecDeque<(f64, f64)>,
@@ -147,7 +147,7 @@ impl Lodger {
     pub fn new(still: bool, stage: Stage) -> Lodger {
         Lodger {
             c: Critter::default(),
-            poses: [LetterPose::REST; 8],
+            poses: [LetterPose::REST; LETTER_CX.len()],
             pointer: Pointer { x: HOLE[0], y: HOLE[1], inside: false, down_x: HOLE[0], down_y: HOLE[1] },
             impacts: VecDeque::with_capacity(8),
             blink: Blink::Open,
@@ -168,7 +168,7 @@ impl Lodger {
     }
 
     fn reset_poses(&mut self, opacity: f64) {
-        self.poses = [LetterPose { opacity, ..LetterPose::REST }; 8];
+        self.poses = [LetterPose { opacity, ..LetterPose::REST }; LETTER_CX.len()];
     }
 
     /// Panel points to logo units (`toUnits`).
