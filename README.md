@@ -58,6 +58,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1
 
 启动器使用自己的 `127.0.0.1:28994` 服务，并显式向桌面传递 `--server`。该端口被占用时直接报错，可通过 `-Port 28996` 指定另一个端口。它不会连接已有服务，不会自动回退到官方服务。
 
+### Ghostty / Zig 下载恢复
+
+首次构建会自动准备固定版本的 Zig 和 Ghostty。部分代理下 Zig 自带下载器会返回 HTTP 400，而系统 curl 正常。出现这一明确错误后可执行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-zig-cache.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1
+```
+
+该恢复脚本仅下载七个固定依赖，使用 Zig 导入本地源目录并逐项比对上游锁定的包哈希，不修改上游依赖声明、不跳过哈希检查。缓存仍位于 `.runtime` 内；运行时需保留可用的代理环境变量。
+
 关闭 Annotai 桌面后，启动器会停止自己启动的后端。开发阶段强制关闭启动器可能留下私有后端，此时执行：
 
 ```powershell
@@ -98,6 +109,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop.ps1
 
 首次启动应是空白配置，需要在 Annotai 内重新连接模型。可以使用同一个供应商账户，但不要复制正式版数据库。模型调用仍会消耗对应账户额度。
 
+## 当前开发构建的限制
+
+- 当前采用上游 `dev-fast` 轻量配置，主界面、Agent 客户端、文件面板及终端代码已构建；没有发送真实模型请求，首次调用前请自行配置供应商。
+- Office 预览和性能监视器等默认可选功能没有启用，以减少首次编译开销。
+- Windows 上游 debug 版的内置网页浏览器默认寻找 `127.0.0.1:47981` 的本地 CEF 引擎。当前没有编译/安装该可选引擎，因此内置网页浏览功能尚不可用；不影响已验收的主界面和私有 Agent 服务。后续可按 `opencode/packages/desktop/crates/browser-pane/README.md` 单独配置，不能通过关闭签名或完整性校验解决。
+- 构建保留上游编译警告和 debug 性能/无障碍提示；未执行自动 `cargo fix` 修改上游。
+- 应用标题、Windows 身份与运行数据已独立；界面中的 OpenCode 字标仍保留上游样式，尚未进行业务品牌或图像标注功能开发。
+
 桌面插件通过 Secret Store 保存的秘密在当前阶段仅驻留 Annotai 进程内存，退出后不保留；这是为了避免上游固定的插件 Keyring 名称串用正式版凭据。后端模型登录仍保存在私有后端数据目录，可以正常持久化。
 
 这是同一 Windows 账户下的应用/数据隔离，**不是安全沙箱**。Agent、插件或终端仍能在获得权限后访问该用户可读写的其他文件；显式打开同一项目也会使用该项目配置。机器级组织策略仍适用，不能将其当作隔离脚本要绕过的限制。
@@ -114,7 +133,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-isolation.ps1 
 
 `tests/runtime-acceptance.ps1` 仅用于首次空白私有后端，会临时创建并删除一条会话，不调用模型。`tests/lifecycle-acceptance.ps1` 必须在 Annotai 停止时运行，检查并发启动及旧启动器退出不会误关新服务。运行时检查会写入 `.runtime/verification`。
 
-`docs/implementation-ledger.md` 记录已完成项目和实际限制。脚本存在或单元检查通过不代表原生桌面已经构建、GUI 已验收；以该记录和实际输出为准。
+`docs/implementation-ledger.md` 记录已完成项目和实际限制。当前已完成原生构建、主界面就绪截图、与官方窗口同时运行、私有数据路径和正式启动入口的正常退出验收。验收后 Annotai 已关闭；使用 `Start-Annotai.cmd` 再次启动。
 
 ## 后续开发
 
