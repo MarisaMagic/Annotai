@@ -1,6 +1,8 @@
 # Annotai — 独立的 OpenCode 桌面开发环境
 
-在 Windows 上开发基于 OpenCode 的图像标注应用。本阶段只建立独立的原生桌面开发环境，不实现标注功能。
+在 Windows 上开发基于 OpenCode 的图像标注应用。当前已建立独立的原生桌面开发环境，标注功能尚未实现。
+
+[产品愿景与讨论记录](docs/product-vision.md) 汇总了使用场景、首版范围、验收原则和五个开发阶段。[第一阶段设计规格](docs/superpowers/specs/2026-12-27-annotai-first-annotation-design.md) 描述从自然语言委托到人工修正、保存和导出的试用流程。
 
 ## 基线
 
@@ -20,7 +22,7 @@ Annotai/
   opencode/          # Annotai 源码子模块，对应 annotai/source 分支
   scripts/           # 安装、编译、启动、停止及验收
   tests/             # 启动器隔离行为检查（不放进上游 desktop 工作区）
-  docs/              # 实施记录
+  docs/              # 产品讨论、实施记录和 GitHub 工作流
   .tools/            # 项目内 PowerShell/Bun/Rust，Git 忽略
   .runtime/          # 私有数据库、配置、认证、缓存，Git 忽略
   Start-Annotai.cmd
