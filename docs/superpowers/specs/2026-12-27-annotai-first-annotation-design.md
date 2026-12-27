@@ -1,6 +1,6 @@
 # Annotai 第一阶段设计：从一句委托到可用的车辆标注
 
-2026-12-27 · 用户已审阅批准，技术实施计划已获批，按子代理分任务实施并审查。对应[产品愿景第 16.9 项](../../product-vision.md#首版验证)的第一个里程碑，执行范围见[实施计划](../plans/2026-12-27-annotai-first-annotation.md)。下列验收场景尚未执行。
+2026-12-27 · 用户已审阅批准，技术实施计划已获批，按子代理分任务实施并审查。对应[产品愿景第 16.9 项](../../product-vision.md#首版验证)的第一个里程碑，执行范围见[实施计划](../plans/2026-12-27-annotai-first-annotation.md)。当前实现已可选试用，七场景的分层证据及 PASS/PARTIAL/BLOCKED 状态见[试用与验收记录](../../annotation-first-trial.md)，整体为 **IMPLEMENTED_WITH_ACCEPTANCE_GAP**：真实 LLM 委托与随附后端 registry 未通过，不能将下列条件视为已全部满足。规格要求保持不变。
 
 ## 试用者要完成什么
 

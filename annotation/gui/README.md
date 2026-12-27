@@ -54,10 +54,12 @@ outcomes replay as conflicts; cancel and refresh before a deliberate new edit.
 **Export visible COCO** exports the explicitly displayed image page to a NEW
 directory. It exports saved native/manual objects without reference labels,
 reports unprocessed/failed selections and does not assert quality or review.
-COCO label import UI is not duplicated in Task7 under the controller's scope
-ruling. Core import already exists; **stage import is not accepted until Task8
-delivers a usable Agent dataset route with explicit bindings and actual end-to-end
-verification**. This is pending integration, not a user decision to remove import.
+COCO label import UI is not duplicated under the controller's scope ruling.
+The Agent dataset route now provides explicit bindings and was exercised through
+actual native callbacks/core/import/export with an independent reader. This does
+not close the shipped-backend registry or authorized natural-language LLM gate;
+see the [trial acceptance matrix](../../docs/annotation-first-trial.md). Import
+was not removed from the milestone or accepted solely from core unit tests.
 
 ## Boundaries
 

@@ -1,6 +1,6 @@
 # Annotai — 独立的 OpenCode 桌面开发环境
 
-在 Windows 上开发基于 OpenCode 的图像标注应用。当前已建立独立的原生桌面开发环境，标注功能尚未实现。
+在 Windows 上开发基于 OpenCode 的图像标注应用。当前已实现可选开启的第一阶段框标注试用：原生画布、人工编辑与保护、持久化、COCO 和 Agent 工具接入。**状态为 IMPLEMENTED_WITH_ACCEPTANCE_GAP，不是整阶段验收通过**：真实自然语言 LLM 会话及随附后端工具注册验证仍阻塞，物理输入与性能也有未关闭项。五阶段产品愿景尚未全部实现。
 
 [产品愿景与讨论记录](docs/product-vision.md) 汇总了使用场景、首版范围、验收原则和五个开发阶段。[第一阶段设计规格](docs/superpowers/specs/2026-12-27-annotai-first-annotation-design.md) 描述从自然语言委托到人工修正、保存和导出的试用流程。
 
@@ -65,6 +65,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1
 
 也可双击 `Start-Annotai.cmd`。此入口只运行已经构建的桌面端，不在后台偷偷下载或编译。`scripts/dev.ps1 -Build` 可先构建再启动。
 
+### 第一阶段标注试用（显式开启）
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/annotation.ps1 -Action Build
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -Annotation
+```
+
+首次还需上面的桌面构建。命令面板选择 **Annotation: Open box editor**。普通启动、双击入口和现有快捷方式**不默认开启标注**；缺少固定路径的 core 或插件时在启动后端前报错，不从 PATH 寻找替代品。浏览、手工编辑、重开和导出无需推理环境或模型登录。详见[完整试用与七场景验收状态](docs/annotation-first-trial.md)和[真实本地检测示例](docs/annotation-model-example.md)。
+
+桌面必须从子模块固定源码重新构建，包含取消拖动的 host 修复；不要将旧二进制当作已验收版本。当前源码提交 `869885d14d` 仍只在本地，跨机器获取前须按[源码先发布顺序](docs/annotation-first-trial.md#构建与源码交付边界)获准发布两个仓库，本文不执行发布。
+
 运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/create-shortcut.ps1`，可在桌面创建带 Annotai 图标的快捷方式；它仍指向 `Start-Annotai.cmd`，保留完整的隔离环境。
 
 启动器使用自己的 `127.0.0.1:28994` 服务，并显式向桌面传递 `--server`。该端口被占用时直接报错，可通过 `-Port 28996` 指定另一个端口。它不会连接已有服务，不会自动回退到官方服务。
@@ -126,7 +137,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop.ps1
 - Office 预览和性能监视器等默认可选功能没有启用，以减少首次编译开销。
 - Windows 上游 debug 版的内置网页浏览器默认寻找 `127.0.0.1:47981` 的本地 CEF 引擎。当前没有编译/安装该可选引擎，因此内置网页浏览功能尚不可用；不影响已验收的主界面和私有 Agent 服务。后续可按 `opencode/packages/desktop/crates/browser-pane/README.md` 单独配置，不能通过关闭签名或完整性校验解决。
 - 构建保留上游编译警告和 debug 性能/无障碍提示；未执行自动 `cargo fix` 修改上游。
-- 应用图标、新会话像素字标和启动轮廓动画已改为 Annotai，支持亮暗主题；彩蛋入口位于最后一个 `i` 的方点。其他页面仍可能保留上游品牌，图像标注功能尚未开发。
+- 应用图标、新会话像素字标和启动轮廓动画已改为 Annotai，支持亮暗主题；彩蛋入口位于最后一个 `i` 的方点。其他页面仍可能保留上游品牌；框标注需显式 `-Annotation` 开启，验收缺口见试用文档。
 
 桌面插件通过 Secret Store 保存的秘密在当前阶段仅驻留 Annotai 进程内存，退出后不保留；这是为了避免上游固定的插件 Keyring 名称串用正式版凭据。后端模型登录仍保存在私有后端数据目录，可以正常持久化。
 
@@ -142,9 +153,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-isolation.ps1 
 
 隔离检查覆盖真实子进程环境、凭据排除、目录重定向、Windows 参数、初始化幂等、缺失 CLI/端口冲突及拒绝终止无关进程。安装检查验证源码祖先和基线幂等；`check-isolation.ps1` 还检查正在运行的私有服务、认证、监听范围、CLI 实际路径及正式版基线文件哈希。
 
+标注回归与门禁使用 `tests/annotation/acceptance.ps1 -PythonPath '<已授权解释器绝对路径>'`，不安装依赖、不调用模型。默认即使纯测试全绿也返回 **3（ACCEPTANCE_BLOCKED）**并写 JSON；明确只要纯回归时用 `-Scope Regression`，其 **0 仅代表回归通过，不代表里程碑通过**。`-PlanOnly` 返回 3，不运行任何套件。原正式版 Dec19 基线与当前 service/config 已有历史差异；不要重置基线掩盖它，使用另存的只读同轮比较。详见试用文档。
+
 `tests/runtime-acceptance.ps1` 仅用于首次空白私有后端，会临时创建并删除一条会话，不调用模型。`tests/lifecycle-acceptance.ps1` 必须在 Annotai 停止时运行，检查并发启动及旧启动器退出不会误关新服务。运行时检查会写入 `.runtime/verification`。
 
-`docs/implementation-ledger.md` 记录已完成项目和实际限制。当前已完成原生构建、主界面就绪截图、与官方窗口同时运行、私有数据路径和正式启动入口的正常退出验收。验收后 Annotai 已关闭；使用 `Start-Annotai.cmd` 再次启动。
+`docs/implementation-ledger.md` 记录开发环境的历史验收；标注试用的当前证据和限制见 `docs/annotation-first-trial.md`。历史“已关闭”记录不代表当前进程状态，勿为验收关闭用户窗口。
 
 ## 后续开发
 
