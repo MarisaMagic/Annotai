@@ -1,6 +1,10 @@
 # 第一阶段框标注试用与验收
 
 **交付状态：IMPLEMENTED_WITH_ACCEPTANCE_GAP。整里程碑未通过。**
+2026-12-28：整变更审查及最后一轮限定复审已完成，修复提交 `0464410`
+获准作为 **非 LLM 本地试用的代码就绪版本**。这项批准不关闭下述实际 LLM、
+物理交互、内存性能和历史保全门禁。主 Agent 已另行重跑八组完整回归，全部通过；
+报告仍为 `REGRESSION_PASS_ONLY`、`milestone_accepted:false`。
 这是第一阶段的可选试用，不是五阶段产品完成声明。原生编辑、核心可靠性、
 COCO 和真实本地检测已有证据；随附私有后端 **0 integrations / 0 connected**，
 尚未验证实际 backend registry 或一次获准的自然语言 LLM→工具→核心→画布会话。
@@ -169,4 +173,6 @@ wrapper 额外执行其原有嵌套构建/测试，
   原图/权重/来源许可见[模型示例](annotation-model-example.md#evidence-level-and-remaining-acceptance-gate)。
   两张Songdo开发图及近重复样本不进入后续独立质量集，弱小检测器的输出不是准确率证据。
 
-下一步由 controller 做独立整变更审查/验收，保留所有未关闭项；未授权发布前只保留本地提交。
+独立整变更审查与限定复审已批准非 LLM 本地试用代码。下一步需要用户在 Annotai
+私有实例中配置获准的 provider/model，并明确实际图片和费用授权，才能开展真实
+自然语言与随附后端 registry 验收；物理试用和性能门禁另行验证。未授权发布前只保留本地提交。
