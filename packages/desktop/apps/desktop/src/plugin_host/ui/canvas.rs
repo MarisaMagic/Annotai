@@ -327,7 +327,11 @@ pub fn node(a: &mut NodeArgs) -> Result<El, String> {
                     Phase::Up => up_cb.as_ref().map(|cb| ("pointer-up", cb, 0)),
                 };
                 if let Some((kind, cb, m)) = target {
-                    cb.run(app, tx, pointer_fields(kind, d.x, d.y, d.w, d.h, None, FitMode::Fill, btn, m, mods));
+                    // Escape/focus-loss ends a native drag with Phase::Up too. Preserve the
+                    // cancellation bit so a persistent editor does not commit a canceled edit.
+                    let mut fields = pointer_fields(kind, d.x, d.y, d.w, d.h, None, FitMode::Fill, btn, m, mods);
+                    fields.push(("cancelled", Data::Bool(d.cancelled())));
+                    cb.run(app, tx, fields);
                 }
             });
     }
