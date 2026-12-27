@@ -141,8 +141,16 @@ pub fn execute_with_actor(request: Request, actor: crate::annotations::Actor) ->
         | "annotations.conflicts"
         | "annotations.history"
         | "annotations.undo"
-        | "annotations.apply_file" => {
+        | "annotations.apply_file"
+        | "coco.import"
+        | "coco.export" => {
             let result = match request.operation.as_str() {
+                "coco.import" => typed(request.payload, |p| {
+                    crate::coco::import(p, request.project_id.as_deref())
+                }),
+                "coco.export" => typed(request.payload, |p| {
+                    crate::coco::export(p, request.project_id.as_deref())
+                }),
                 "project.create" => serde_json::from_value(request.payload)
                     .map_err(|_| crate::project::invalid_payload())
                     .and_then(|p| crate::project::create(p, request.project_id.as_deref()))

@@ -6,6 +6,7 @@ pub use protocol::{execute, execute_with_actor, Request, Response};
 pub mod annotation_files;
 pub mod annotations;
 pub mod categories;
+pub mod coco;
 pub mod geometry;
 pub mod history;
 pub mod protection;

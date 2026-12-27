@@ -271,6 +271,7 @@ fn plan(
     request: &ChangeSet,
     source: &Source,
     actor: Actor,
+    import: Option<&crate::coco::ImportIntent>,
 ) -> Result<(Vec<Planned>, Vec<ApplyIssue>, bool), ProtocolError> {
     let mut planned = Vec::new();
     let mut issues = Vec::new();
@@ -343,14 +344,7 @@ fn plan(
                     if let Some(e) = &origin.external {
                         if store.connection.query_row("SELECT EXISTS(SELECT 1 FROM annotation_tombstones WHERE image_id=?1 AND content_version=?2 AND external_namespace=?3 AND external_id=?4)",params![request.image_id,request.content_version,e.namespace,e.id],|r|r.get::<_,bool>(0)).map_err(db_error)? { return Err(error("tombstone_conflict","Deleted external identity cannot be recreated.")); }
                     }
-                    if actor != Actor::Human
-                        && crate::protection::ambiguous(
-                            &store.connection,
-                            &request.image_id,
-                            &request.content_version,
-                            *bbox,
-                            None,
-                        )?
+                    if actor != Actor::Human && ambiguous_for(store, request, import, *bbox, None)?
                     {
                         return Err(error(
                             "ambiguous_identity",
@@ -434,18 +428,15 @@ fn plan(
                             "Only a trusted human may modify a protected object.",
                         ));
                     }
+                    if let Some(intent) = import {
+                        intent.check_update(&store.connection, i, &before)?;
+                    }
                     let after = match op {
                         Change::Update {
                             category_id, bbox, ..
                         } => {
                             if actor != Actor::Human
-                                && crate::protection::ambiguous(
-                                    &store.connection,
-                                    &request.image_id,
-                                    &request.content_version,
-                                    *bbox,
-                                    Some(object_id),
-                                )?
+                                && ambiguous_for(store, request, import, *bbox, Some(object_id))?
                             {
                                 return Err(error("ambiguous_identity","Changed geometry overlaps another existing or deleted identity."));
                             }
@@ -500,7 +491,7 @@ fn plan(
         for (i, (left_index, left)) in planned.iter().enumerate() {
             for (right_index, right) in planned.iter().skip(i + 1) {
                 if let (Some(a), Some(b)) = (&left.after, &right.after) {
-                    if overlaps(a.bbox, b.bbox) {
+                    if overlaps(a.bbox, b.bbox) && import.is_none() {
                         competing.insert(*left_index);
                         competing.insert(*right_index);
                     }
@@ -527,6 +518,27 @@ fn plan(
         .collect();
     issues.sort_by_key(|issue| issue.operation_index);
     Ok((planned, issues, conflict))
+}
+
+fn ambiguous_for(
+    store: &store::Store,
+    request: &ChangeSet,
+    import: Option<&crate::coco::ImportIntent>,
+    bbox: BBox,
+    exclude: Option<&str>,
+) -> Result<bool, ProtocolError> {
+    if let Some(intent) = import {
+        // Propagate storage errors: never convert a failed guard into a saved conflict.
+        Ok(!intent.allows_existing(&store.connection, request, bbox, exclude)?)
+    } else {
+        crate::protection::ambiguous(
+            &store.connection,
+            &request.image_id,
+            &request.content_version,
+            bbox,
+            exclude,
+        )
+    }
 }
 
 /// Common per-image atomic entry for trusted GUI, agent and import callers.
@@ -573,12 +585,22 @@ fn apply_in_store(
     actor: Actor,
 ) -> Result<ApplyReport, ProtocolError> {
     let semantics=serde_json::to_string(&serde_json::json!({"kind":"apply","project_id":store.info.project_id,"actor":actor.label(),"image_id":request.image_id,"content_version":request.content_version,"operations":request.operations})).map_err(|_|invalid_payload())?;
+    submit_in_store(request, store, actor, semantics, None)
+}
+
+pub(crate) fn submit_in_store(
+    request: ChangeSet,
+    store: store::Store,
+    actor: Actor,
+    semantics: String,
+    import: Option<&crate::coco::ImportIntent>,
+) -> Result<ApplyReport, ProtocolError> {
     if let Some(report) = crate::history::replay(&store, &request.submission_id, &semantics)? {
         return Ok(report);
     }
     let source = source(&store, &request.image_id, &request.content_version)?;
     check_source(&source)?;
-    let (planned, issues, conflict) = plan(&store, &request, &source, actor)?;
+    let (planned, issues, conflict) = plan(&store, &request, &source, actor, import)?;
     let revision = if planned.is_empty() {
         store.info.revision
     } else {
