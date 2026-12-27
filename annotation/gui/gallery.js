@@ -1,4 +1,9 @@
 // Visible-window ownership and a strict decoded-byte cap. No retained base64 originals.
+exports.thumbnailState = (entry, cached, decoded) => {
+    if(cached) return decoded.status==='failed' ? 'Error' : decoded.status==='loaded' ? 'ready' : 'Loading';
+    if(!entry)return 'Unavailable';
+    return entry.phase==='loading'?'Loading':entry.phase==='ready'?'Evicted':entry.phase==='error'?'Error':'Unavailable';
+};
 exports.cache = function (limit, release) {
     const entries = new Map();
     let bytes = 0;

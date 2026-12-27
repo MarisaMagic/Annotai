@@ -2,25 +2,26 @@ const ui = require('@opencode/ui');
 const canvas = require('./canvas');
 const viewport = require('./viewport');
 const categories = require('./categories');
+const model = require('./project_state');
+const gallery = require('./gallery');
 exports.render = function (env, view, props) {
     const s = env.state;
     const bounds = { width: Math.max(100,props.width-24), height: Math.max(100,props.height-390) };
-    if (env.bounds && (env.bounds.width !== bounds.width || env.bounds.height !== bounds.height)) { s.pointer=null; if (!['submitting','error'].includes(s.interaction.phase)) s.interaction={phase:'idle',selected:s.interaction.selected}; }
+    if (env.bounds && (env.bounds.width !== bounds.width || env.bounds.height !== bounds.height)) { s.pointer=null; if (!model.saveBlocked(s.save)) { model.touch(s);s.interaction={phase:'idle',selected:s.interaction.selected}; } }
     env.bounds = bounds;
     const decoded = s.image.phase === 'ready' ? env.Images.State(s.image.handle) : {status:'empty'};
     const ready = s.image.phase === 'ready' && decoded.status === 'loaded';
-    const fire = () => env.changed.Fire();
     const button = (text,key,onPress) => ui.button({text,key,size:'small',onPress});
     const transform = ready ? canvas.transform(s,bounds) : null;
-    const zoom = (factor,x,y) => { if (!ready) return; s.transform={mode:'free',...viewport.zoom(transform,factor,x,y)}; fire(); };
+    const zoom = (factor,x,y) => { if (!ready) return; env.actions.editView(()=>{s.transform={mode:'free',...viewport.zoom(transform,factor,x,y)};}); };
     const selected = ready ? s.image.objects.find(o => o.object_id===s.interaction.selected) : null;
     const pointer = viewport.readout(s,decoded,bounds).pointer;
     const busy = s.project.phase !== 'ready';
     const thumbs = s.gallery.map((record,index) => {
         const cached = env.thumbnails.get(record.image_id);
-        if (cached) env.Images.State(cached.handle);
+        const thumbnail=gallery.thumbnailState(s.thumbnails[record.image_id],cached,cached?env.Images.State(cached.handle):null);
         return ui.col({key:'thumb-'+record.image_id,w:92,gap:2,clip:true},[
-            cached ? ui.surface({image:cached.handle,w:72,h:42,fit:'contain',label:record.source_path}) : ui.text(record.status==='ready'?'…':'Unavailable',{size:10}),
+            cached && thumbnail==='ready' ? ui.surface({image:cached.handle,w:72,h:42,fit:'contain',label:record.source_path}) : ui.text(thumbnail,{size:10}),
             ui.button({text:(index+1)+': '+record.source_path.split(/[\\/]/).pop(),key:'image-'+record.image_id,w:90,size:'small',onPress:()=>env.actions.select(record)}),
             ui.text(record.image_id.slice(0,8),{size:9,color:'text-weak'}),
         ]);
@@ -34,17 +35,18 @@ exports.render = function (env, view, props) {
         ...(!busy?[
             ui.row({gap:4,wrap:true},[
                 button('Category: '+(s.categories.find(c=>c.category_id===s.category)||{name:'none'}).name,'annotai-category',async()=>{
+                    if(model.saveBlocked(s.save))return;
                     const generation=s.generation;
                     const value=await env.Dialog.SelectAsync({title:'Select category',options:s.categories.map(c=>({value:c.category_id,label:c.name})),value:s.category});
-                    if(value && generation===s.generation){s.category=value;fire();}
+                    if(value && generation===s.generation)env.actions.editView(()=>{s.category=value;});
                 }),
                 button('New class','annotai-new-class',()=>categories.edit(env,false)),button('Rename class','annotai-rename-class',()=>categories.edit(env,true)),
                 button('Apply class to box','annotai-change-class',()=>env.actions.classSelected()),
             ]),
             ui.row({gap:4,wrap:true},[
-                ...['select','draw','pan'].map(tool=>button((s.tool===tool?'● ':'')+tool,'annotai-tool-'+tool,()=>{s.tool=tool;fire();})),
-                button('Fit','annotai-fit',()=>{s.transform={mode:'fit'};fire();}),
-                button('1:1 raw','annotai-actual',()=>{if(ready){s.transform={mode:'free',scale:1,x:(bounds.width-s.image.record.raw_width)/2,y:(bounds.height-s.image.record.raw_height)/2};fire();}}),
+                ...['select','draw','pan'].map(tool=>button((s.tool===tool?'● ':'')+tool,'annotai-tool-'+tool,()=>env.actions.editView(()=>{s.tool=tool;}))),
+                button('Fit','annotai-fit',()=>env.actions.editView(()=>{s.transform={mode:'fit'};})),
+                button('1:1 raw','annotai-actual',()=>{if(ready)env.actions.editView(()=>{s.transform={mode:'free',scale:1,x:(bounds.width-s.image.record.raw_width)/2,y:(bounds.height-s.image.record.raw_height)/2};});}),
                 button('−','annotai-minus',()=>zoom(.8,bounds.width/2,bounds.height/2)),button('+','annotai-plus',()=>zoom(1.25,bounds.width/2,bounds.height/2)),
                 button('Delete box','annotai-delete',()=>env.actions.deleteSelected()),button('Cancel draft','annotai-cancel-drag',()=>env.actions.cancel()),button('History / undo','annotai-history',()=>env.actions.history()),
             ]),

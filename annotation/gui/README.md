@@ -31,19 +31,33 @@ Native canvas Escape/focus-loss cancellation requires the included narrow
 host forwarding fix (`Drag::cancelled()` on canvas pointer-up); an older
 unpatched desktop must not be represented as cancellation-safe.
 
-Save states are idle/submitting/saved/error. Pending/failed saves block image
+Save states are idle/submitting/resolving/saved/error. Pending/failed saves block image
 switch and further mutations. Failure retains its draft, exact payload and
 submission ID. Retry queries `annotations.submission` before any resend;
 recorded outcomes trigger a fresh current objects query, never old geometry
 replacement. Canceling an uncertain draft first queries the durable outcome
-and reloads current objects. In-memory drafts are **not durable across app
+and attempts to reload current objects. Resolution exclusively owns lookup and
+reload: retry, repeated cancel, navigation, mutations and session eviction cannot
+overtake it. If lookup fails, the outcome remains unknown and the draft stays
+tracked. If lookup returns null or a recorded outcome but reload fails (changed,
+missing or reindexed source), explicit Cancel resolves the draft and marks the
+image unavailable, retaining the known outcome and reload error. Navigation and
+explicit reindex are then allowed. A confirmed successful save remains saved even
+if current-image reload fails; it is not falsely presented as an unknown commit.
+Manual/targeted refresh uses request ownership and an editing epoch at completion;
+new gestures/saves invalidate old reads without locking editing while reads run.
+Same-image refresh preserves transform, selection, pointer draft and history.
+In-memory drafts are **not durable across app
 exit**; committed records remain queryable in core history. Conflicted saved
 outcomes replay as conflicts; cancel and refresh before a deliberate new edit.
 
 **Export visible COCO** exports the explicitly displayed image page to a NEW
 directory. It exports saved native/manual objects without reference labels,
 reports unprocessed/failed selections and does not assert quality or review.
-COCO label import is outside this editor's Task7 scope.
+COCO label import UI is not duplicated in Task7 under the controller's scope
+ruling. Core import already exists; **stage import is not accepted until Task8
+delivers a usable Agent dataset route with explicit bindings and actual end-to-end
+verification**. This is pending integration, not a user decision to remove import.
 
 ## Boundaries
 
@@ -59,13 +73,16 @@ COCO label import is outside this editor's Task7 scope.
   Raw dimensions are authoritative, decoded preview dimensions are separately
   displayed. Unknown/nonidentity EXIF is unavailable, never fake editable axes.
 - Preview is read-only `images.preview` for indexed identities, max encoded
-  450000 bytes; default max side2048/thumbnail256, adaptive reduction permitted.
+  450000 bytes; default max side2048/GUI thumbnail160, adaptive reduction permitted.
   Original file read32MiB/decode128MiB limits remain. No original-resolution
   quality guarantee, network fetch, or broader workspace permission helper.
 - Selected decoded cache16MiB + thumbnails1MiB per retained session, ≤3 sessions
   (51MiB explicit decoded cache budget, below64MiB). Nonvisible handles released;
   identical handles are not released while retained. Host/GPU/process/VM overhead
   is additional, not covered by this cache accounting or a measured OS ceiling.
+  Eight160×160 RGBA thumbnails require at most819200 bytes, so all visible
+  thumbnails fit. Loading, unavailable, error and evicted placeholders are distinct;
+  a missing/evicted/failed handle is never labeled permanently loading.
 - 1000 complete boxes (≤1005 canvas operations/4020 complexity with handles),
   ≤2000 categories/history entries; exceeding a budget refuses, never truncates
   geometry. Gallery pages8, core indexing200. Native labels are not painted over

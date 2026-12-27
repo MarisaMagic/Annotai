@@ -14,7 +14,7 @@ module.exports = plugin.defineWindow(ctx => {
         const key=ctx.GetService('Servers').Current()+'|'+props.sessionId+'|'+props.directory;
         if (!sessions.has(key)) {
             if (sessions.size >= 3) {
-                const candidate=Array.from(sessions.entries()).find(entry=>!['submitting','error'].includes(entry[1].state.save.phase));
+                const candidate=Array.from(sessions.entries()).find(entry=>model.canEvict(entry[1].state));
                 if (!candidate) return require('@opencode/ui').text('Three editor sessions have pending saves. Resolve one before opening another.');
                 candidate[1].state.generation++; candidate[1].state.lifecycle='disposed'; candidate[1].selected.clear(); candidate[1].thumbnails.clear(); sessions.delete(candidate[0]);
             }
@@ -23,6 +23,6 @@ module.exports = plugin.defineWindow(ctx => {
         return require('./panel').render(sessions.get(key),view,props);
     }});
     ctx.AddCommand({id:'open',title:'Annotation: Open box editor',requiresSession:true,run:()=>ctx.GetService('Layout').OpenPanel('main')});
-    ctx.FocusChanged.Connect(focused=>{if(!focused)for(const env of sessions.values())if(!['submitting','error'].includes(env.state.interaction.phase)){env.state.interaction={phase:'idle'};env.changed.Fire();}});
+    ctx.FocusChanged.Connect(focused=>{if(!focused)for(const env of sessions.values())if(!model.saveBlocked(env.state.save)){model.touch(env.state);env.state.interaction={phase:'idle'};env.changed.Fire();}});
     ctx.Disposing.Connect(()=>{for(const env of sessions.values()){env.state.generation++;env.state.lifecycle='disposed';env.selected.clear();env.thumbnails.clear();}sessions.clear();});
 });

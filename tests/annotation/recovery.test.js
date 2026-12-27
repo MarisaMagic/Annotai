@@ -1,0 +1,114 @@
+// Deferred core calls exercise production actions, not a replica of host input/rendering.
+const assert = require('node:assert/strict');
+const actions = require('../../annotation/gui/actions');
+const model = require('../../annotation/gui/project_state');
+const gallery = require('../../annotation/gui/gallery');
+function deferred() { let resolve, reject; const promise = new Promise((a,b) => { resolve=a; reject=b; }); return {promise,resolve,reject}; }
+async function flush() { for(let i=0;i<12;i++) await Promise.resolve(); }
+function setup() {
+    const s=model.initial();
+    s.project={phase:'ready',key:'root|management|p',info:{workspace_root:'D:/root',management_directory:'D:/management',project_id:'p'}};
+    s.image={phase:'ready',record:{image_id:'a',content_version:'v',raw_width:100,raw_height:100,status:'ready'},objects:[{object_id:'x',version:1,category_id:'c',bbox:[10,10,40,40]}]};
+    s.category='c';s.categories=[{category_id:'c',name:'original'}];s.transform={mode:'free',scale:1,x:0,y:0};s.history=[{revision:1,ordinal:0}];
+    const calls=[],released=[];let next=0;
+    const env={state:s,changed:{Fire(){}},Images:{FromEncoded(){return 'h'+(++next);}},selected:gallery.cache(16*1024*1024,h=>released.push(h)),thumbnails:gallery.cache(1024*1024,h=>released.push(h)),Composer:{Focused(){return false;},Directory(){return 'D:/root';}},Layout:{Focus(){}},Dialog:{},bounds:{width:200,height:200},bridge:{async call(op,payload){calls.push({op,payload});return {objects:[],categories:[],images:[],revision:1,next_cursor:null};}}};
+    env.actions=actions.create(env);
+    function failed() { s.save={...model.pending({submission_id:'stable',image_id:'a',content_version:'v',operations:[{op:'create',category_id:'c',bbox:[1,2,3,4]}]},model.identity(s)),phase:'error',info:s.project.info,message:'timeout'};s.interaction={phase:'error',bbox:[1,2,3,4]}; }
+    return {env,s,calls,released,failed};
+}
+const tests=[];
+function test(name,fn){tests.push({name,fn});}
+for(const error of ['source_changed','image_unavailable: missing','source_version_conflict']) test('known null lookup permits discard and reindex after '+error,async()=>{
+    const {env,s,calls,failed}=setup();failed();
+    env.bridge.call=async(op,payload)=>{calls.push({op,payload});if(op==='annotations.submission')return {outcome:null};if(op==='annotations.list')throw new Error(error);return {entries:[],images:[],revision:2,next_cursor:null};};
+    await env.actions.cancel();
+    assert.equal(s.save.phase,'idle');assert.equal(s.image.phase,'error');assert.match(s.image.message,new RegExp(error.split(':')[0]));
+    assert.equal(s.interaction.phase,'idle');
+    await env.actions.indexBatch(['D:/owned/new.jpg'],model.identity(s));assert(calls.some(c=>c.op==='images.index'));
+});
+test('committed apply followed by reload failure retains known outcome without save trap',async()=>{
+    const {env,s}=setup();const outcome={status:'changed',revision:2,issues:[],submission_id:'saved'};
+    env.bridge.call=async(op)=>{if(op==='annotations.apply')return outcome;throw new Error('source_changed');};
+    env.actions.submit([{op:'create',category_id:'c',bbox:[1,2,3,4]}]);await flush();
+    assert.equal(s.save.phase,'saved');assert.deepEqual(s.save.outcome,outcome);assert.equal(s.image.phase,'error');assert.equal(s.interaction.phase,'idle');
+});
+test('failed lookup keeps unknown draft and retry identity',async()=>{
+    const {env,s,failed}=setup();failed();env.bridge.call=async()=>{throw new Error('storage_busy');};
+    await env.actions.cancel();assert.equal(s.save.phase,'error');assert.equal(s.save.request.submission_id,'stable');assert.deepEqual(s.interaction.bbox,[1,2,3,4]);
+});
+for(const phase of ['lookup','reload']) test('resolving '+phase+' excludes retry repeated cancel navigation mutation and eviction',async()=>{
+    const {env,s,calls,failed}=setup();failed();const lookup=deferred(),reload=deferred();
+    env.bridge.call=async(op,payload)=>{calls.push({op,payload});if(op==='annotations.submission')return lookup.promise;if(op==='annotations.list')return reload.promise;return {};};
+    const cancel=env.actions.cancel();
+    if(phase==='reload'){lookup.resolve({outcome:null});await flush();}
+    assert.equal(s.save.phase,'resolving');const owner=s.save;
+    env.actions.retry();await env.actions.cancel();await env.actions.select({image_id:'b',content_version:'vb',status:'ready'});
+    await env.actions.indexBatch(['new.jpg'],model.identity(s));env.actions.submit([]);await env.actions.refresh();await env.actions.export();
+    assert.equal(s.save,owner);assert.equal(s.image.record.image_id,'a');
+    assert.equal(model.canEvict(s),false);
+    assert.equal(calls.filter(c=>c.op==='annotations.submission').length,1);assert(!calls.some(c=>['annotations.apply','images.index','images.preview','coco.export'].includes(c.op)));
+    lookup.resolve({outcome:null});reload.resolve({objects:[],revision:1,next_cursor:null});await cancel;assert.equal(s.save.phase,'idle');
+});
+for(const phase of ['lookup','reload']) test('late cancel '+phase+' cannot alter a replaced owner/image',async()=>{
+    const {env,s,calls,failed}=setup();failed();const lookup=deferred(),reload=deferred();
+    env.bridge.call=async(op,payload)=>{calls.push({op,payload});return op==='annotations.submission'?lookup.promise:reload.promise;};
+    const task=env.actions.cancel();if(phase==='reload'){lookup.resolve({outcome:null});await flush();}
+    s.generation++;s.image={phase:'ready',record:{image_id:'b',content_version:'vb'},objects:[]};const newer={phase:'submitting',request:{submission_id:'new'}};s.save=newer;s.interaction={phase:'submitting',bbox:[7,7,7,7]};
+    lookup.resolve({outcome:null});reload.resolve({objects:[{object_id:'old'}],revision:1,next_cursor:null});await task;
+    assert.equal(s.save,newer);assert.equal(s.image.record.image_id,'b');assert.deepEqual(s.interaction.bbox,[7,7,7,7]);
+    if(phase==='lookup')assert(!calls.some(c=>c.op==='annotations.list'));
+});
+for(const tool of ['draw','move','resize']) test('delayed manual refresh preserves new '+tool+' draft viewport and history',async()=>{
+    const {env,s,calls}=setup();const categories=deferred();env.bridge.call=async(op,payload)=>{calls.push({op,payload});if(op==='categories.list')return categories.promise;return {objects:[],images:[],revision:1,next_cursor:null};};
+    const task=env.actions.refresh();s.tool=tool==='draw'?'draw':'select';if(tool==='resize')s.interaction={phase:'idle',selected:'x'};
+    env.actions.pointer('down',{x:tool==='resize'?50:20,y:tool==='resize'?50:20,button:'left'},{scale:1,x:0,y:0});env.actions.pointer('move',{x:60,y:65},{scale:1,x:0,y:0});
+    const draft=JSON.parse(JSON.stringify(s.interaction));const transform=s.transform;const history=s.history;
+    categories.resolve({categories:[{category_id:'other',name:'stale'}],revision:1,next_cursor:null});await task;
+    assert.deepEqual(s.interaction,draft);assert.equal(s.interaction.phase,tool);assert.equal(s.transform,transform);assert.equal(s.history,history);assert.equal(s.category,'c');assert.equal(s.categories[0].name,'original');assert(!calls.some(c=>c.op==='annotations.apply'));
+});
+test('targeted refresh started before save cannot overwrite committed snapshot or draft',async()=>{
+    const {env,s}=setup();const old=deferred(),apply=deferred();let lists=0;
+    env.bridge.call=async(op)=>{if(op==='annotations.list')return ++lists===1?old.promise:{objects:[{object_id:'new',bbox:[3,3,3,3]}],revision:2,next_cursor:null};if(op==='annotations.apply')return apply.promise;return {history:[],revision:2,next_cursor:null};};
+    const refresh=env.actions.refreshImage(model.identity(s));env.actions.submit([{op:'create',category_id:'c',bbox:[1,2,3,4]}]);const owner=s.save;
+    old.resolve({objects:[{object_id:'stale'}],revision:1,next_cursor:null});await refresh;assert.equal(s.save,owner);assert.equal(s.image.objects[0].object_id,'x');
+    apply.resolve({status:'changed',revision:2,issues:[]});await flush();assert.equal(s.image.objects[0].object_id,'new');
+});
+test('all eight square visible thumbnails fit cache and page replacement releases every handle',async()=>{
+    const {env,s,released}=setup();const records=Array.from({length:8},(_,i)=>({image_id:'image'+i,content_version:'v',status:'ready'}));
+    env.bridge.call=async(op,p)=>op==='images.list'?{images:records,revision:1,next_cursor:null}:{width:p.max_side,height:p.max_side,encoded:[1]};
+    await env.actions.gallery();assert.equal(env.thumbnails.bytes(),8*160*160*4);for(const r of records)assert(env.thumbnails.get(r.image_id));assert.equal(released.length,0);
+    env.bridge.call=async()=>({images:[],revision:1,next_cursor:null});
+    await env.actions.gallery('next');assert.equal(released.length,8);assert.equal(env.thumbnails.bytes(),0);
+});
+test('manual refresh object read loses ownership when a later gesture starts',async()=>{
+    const {env,s}=setup();const objects=deferred();
+    env.bridge.call=async(op)=>op==='categories.list'?{categories:s.categories,revision:1,next_cursor:null}:objects.promise;
+    const refresh=env.actions.refresh();await flush();s.tool='draw';env.actions.pointer('down',{x:20,y:20,button:'left'},{scale:1,x:0,y:0});env.actions.pointer('move',{x:60,y:65},{scale:1,x:0,y:0});
+    const draft=s.interaction;const history=s.history;
+    objects.resolve({objects:[],revision:1,next_cursor:null});await refresh;
+    assert.equal(s.interaction,draft);assert.equal(s.image.objects[0].object_id,'x');assert.equal(s.history,history);
+});
+for(const phase of ['lookup','apply','reload'])test('late save '+phase+' retains newer attempt ownership and skips old effects',async()=>{
+    const {env,s,calls,failed}=setup();failed();const lookup=deferred(),apply=deferred(),reload=deferred();
+    env.bridge.call=async(op,payload)=>{calls.push({op,payload});if(op==='annotations.submission')return lookup.promise;if(op==='annotations.apply')return apply.promise;return reload.promise;};
+    const retry=env.actions.retry();
+    if(phase!=='lookup'){lookup.resolve({outcome:null});await flush();}
+    if(phase==='reload'){apply.resolve({status:'changed',revision:2,issues:[]});await flush();}
+    const replacement={phase:'resolving',request:{submission_id:'new'}};s.save=replacement;s.generation++;s.image={phase:'ready',record:{image_id:'b',content_version:'vb'},objects:[{object_id:'new'}]};
+    lookup.resolve({outcome:null});apply.resolve({status:'changed',revision:2,issues:[]});reload.resolve({objects:[{object_id:'old'}],revision:2,next_cursor:null});await retry;
+    assert.equal(s.save,replacement);assert.equal(s.image.objects[0].object_id,'new');
+    if(phase==='lookup')assert(!calls.some(c=>c.op==='annotations.apply'));
+    if(phase!=='reload')assert(!calls.some(c=>c.op==='annotations.list'));
+});
+test('known committed lookup plus failed reload resolves without losing outcome',async()=>{
+    const {env,s,failed}=setup();failed();const outcome={status:'changed',revision:3,issues:[]};
+    env.bridge.call=async(op)=>{if(op==='annotations.submission')return {outcome};throw new Error('source_version_conflict');};
+    await env.actions.cancel();assert.equal(s.save.phase,'idle');assert.deepEqual(s.save.resolution.outcome,outcome);assert.deepEqual(s.image.resolution.outcome,outcome);
+});
+test('missing and failed or evicted thumbnails never pretend to be loading',async()=>{
+    assert.equal(gallery.thumbnailState({phase:'ready'},null,null),'Evicted');
+    assert.equal(gallery.thumbnailState({phase:'error'},null,null),'Error');
+    assert.equal(gallery.thumbnailState(undefined,null,null),'Unavailable');
+    assert.equal(gallery.thumbnailState({phase:'ready'},{handle:'x'},{status:'failed'}),'Error');
+});
+(async()=>{let failed=0;for(const t of tests)try{await t.fn();console.log('PASS: '+t.name);}catch(e){failed++;console.error('FAIL: '+t.name+'\n'+e.stack);}console.log('GUI recovery: '+(tests.length-failed)+'/'+tests.length+' checks passed');if(failed)process.exitCode=1;})();

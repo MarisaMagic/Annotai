@@ -11,10 +11,23 @@ exports.create = function (env) {
     const location = () => ({ workspace_root: project().workspace_root, management_directory: project().management_directory });
     const call = (op, payload, info = project()) => env.bridge.call(op, { workspace_root: info.workspace_root, management_directory: info.management_directory, ...payload }, info.project_id);
     const message = error => { state().message = String(error.message || error); fire(); };
-    async function pages(op, field, payload, max = 2000) {
+    const blocked = () => model.saveBlocked(state().save);
+    function viewRequest(channel) {
+        const ticket={identity:identity(),epoch:state().editEpoch};
+        state().requests[channel]=ticket;
+        return () => current(ticket.identity) && state().requests[channel]===ticket && state().editEpoch===ticket.epoch && !blocked() && state().interaction.phase==='idle';
+    }
+    function unavailable(error, outcome) {
+        env.selected.clear();
+        state().image={phase:'error',record:state().image.record,message:String(error.message || error),resolution:{phase:'known',outcome}};
+        state().pointer=null;
+    }
+    async function pages(op, field, payload, max = 2000, valid = () => true) {
         const info = project(); let cursor = null; const values = []; let revision = null;
         do {
+            if (!valid()) return null;
             const page = await call(op, { ...payload, cursor, limit: 200 }, info);
+            if (!valid()) return null;
             const nextRevision = page.revision === undefined ? page.current_revision : page.revision;
             if (revision !== null && revision !== nextRevision) throw new Error('Project changed during pagination; refresh again.');
             revision = nextRevision; values.push(...page[field]); cursor = page.next_cursor;
@@ -22,23 +35,24 @@ exports.create = function (env) {
         } while (cursor);
         return { values, revision };
     }
-    async function refreshObjects(id) {
-        const result = await pages('annotations.list','objects',{ image_id: id.image_id, content_version: id.content_version }, 1000);
-        if (!current(id)) return;
+    async function refreshObjects(id, valid = () => current(id)) {
+        const result = await pages('annotations.list','objects',{ image_id: id.image_id, content_version: id.content_version }, 1000,valid);
+        if (!result || !valid()) return;
         if (result.revision < state().revision) throw new Error('A newer project revision arrived during load. Refresh the image before editing.');
         state().image = { ...state().image, objects: result.values };
         state().revision = result.revision;
         fire();
     }
-    async function categories() {
+    async function categories(valid = viewRequest('categories')) {
         const id = identity();
-        const result = await pages('categories.list','categories',{});
-        if (!current(id)) return;
+        const result = await pages('categories.list','categories',{},2000,valid);
+        if (!result || !current(id) || !valid()) return;
         state().categories = result.values;
         if (!result.values.some(c => c.category_id === state().category)) state().category = result.values[0] ? result.values[0].category_id : null;
         fire();
     }
     async function gallery(cursor = null) {
+        if (blocked()) return;
         const projectState=state().project;
         const request={phase:'loading',cursor};
         state().galleryRequest=request;
@@ -49,23 +63,28 @@ exports.create = function (env) {
         if (!active()) return;
         state().gallery = result.images; state().cursor = result.next_cursor;
         state().galleryCursor = cursor; state().revision = Math.max(state().revision,result.revision);
-        env.thumbnails.clear(); fire();
+        env.thumbnails.clear(); state().thumbnails={};
+        for(const record of result.images) state().thumbnails[record.image_id]={phase:record.status==='ready'?'loading':'unavailable'};
+        fire();
         // Serial bounded loads keep fast navigation from starting a whole page of abandoned decodes.
         for (const record of result.images) {
             if (!active()) return;
             if (record.status !== 'ready') continue;
             try {
-                const preview = await call('images.preview',{ image_id: record.image_id, content_version: record.content_version, max_side: 256 });
+                const preview = await call('images.preview',{ image_id: record.image_id, content_version: record.content_version, max_side: 160 });
                 if (!active()) return;
                 const handle = env.Images.FromEncoded(new Uint8Array(preview.encoded));
-                if (handle) env.thumbnails.put(record.image_id,handle,preview.width*preview.height*4);
+                if (!handle) throw new Error('Host refused thumbnail.');
+                env.thumbnails.put(record.image_id,handle,preview.width*preview.height*4);
+                state().thumbnails[record.image_id]={phase:'ready'};
                 fire();
-            } catch (error) { if (active()) { state().message = String(error.message); fire(); } }
+            } catch (error) { if (active()) { state().thumbnails[record.image_id]={phase:'error',message:String(error.message)}; state().message = String(error.message); fire(); } }
         }
         if (active()) state().galleryRequest={phase:'ready',cursor};
     }
     async function select(record) {
-        if (state().save.phase === 'submitting' || state().save.phase === 'error') { message('Resolve the pending save (Retry or Cancel draft) before switching images.'); return; }
+        if (blocked()) { message('Resolve the pending save (Retry or Cancel draft) before switching images.'); return; }
+        model.touch(state());
         state().generation++; const id = { ...identity(), image_id: record.image_id, content_version: record.content_version };
         state().save={phase:'idle'};
         env.selected.clear(); state().interaction = { phase: 'idle' }; state().transform = { mode: 'fit' }; state().pointer = null;
@@ -83,11 +102,13 @@ exports.create = function (env) {
         } catch (error) { if (current(id)) { state().image = { phase: 'error', record, message: String(error.message) }; fire(); } }
     }
     async function open(create) {
-        if (state().save.phase === 'submitting' || state().save.phase === 'error') { message('Resolve pending save before changing project.'); return; }
+        if (blocked()) { message('Resolve pending save before changing project.'); return; }
+        const valid=viewRequest('open');
         const root = await env.Dialog.PromptAsync({ title: create ? 'Initialize annotation project — existing image directory' : 'Open annotation project — image directory', initial: env.Composer.Directory() });
-        if (!root) return;
+        if (!root || !valid()) return;
         const management = await env.Dialog.PromptAsync({ title: 'Management directory (blank = .annotai; absolute alternate allowed)', initial: '' });
-        if (management === null || management === undefined) return;
+        if (management === null || management === undefined || !valid()) return;
+        model.touch(state());
         state().generation++; const generation = state().generation;
         env.selected.clear(); env.thumbnails.clear(); state().project = { phase: 'loading' }; state().image = { phase: 'empty' }; state().gallery = []; state().categories = []; state().history = []; state().save = { phase: 'idle' }; fire();
         try {
@@ -99,89 +120,123 @@ exports.create = function (env) {
         } catch (error) { if (generation === state().generation) { state().project = { phase: 'error', message: String(error.message) }; fire(); } }
     }
     async function save(pending, retry) {
-        state().save = { ...pending, phase: 'submitting' }; fire();
+        const attempt={...pending,phase:'submitting'};
+        const owned=()=>current(pending.identity) && state().save===attempt;
+        state().save = attempt; fire();
         try {
             let outcome = null;
-            if (retry) outcome = (await call('annotations.submission',{ submission_id: pending.request.submission_id },pending.info)).outcome;
-            if (!outcome) outcome = await call(pending.operation,pending.request,pending.info);
-            if (!current(pending.identity)) return;
+            if (retry) {
+                outcome = (await call('annotations.submission',{ submission_id: pending.request.submission_id },pending.info)).outcome;
+                if (!owned()) return;
+            }
+            if (!outcome) {
+                outcome = await call(pending.operation,pending.request,pending.info);
+                if (!owned()) return;
+            }
+            attempt.knowledge={phase:'known',outcome};
             const successful = outcome.status === 'changed' || outcome.status === 'noop';
-            if (successful) await refreshObjects(pending.identity);
-            if (!current(pending.identity)) return;
+            let reloadError=null;
+            if (successful) {
+                try { await refreshObjects(pending.identity,owned); }
+                catch(error) { if(!owned())return; reloadError=error; unavailable(error,outcome); }
+                if (!owned()) return;
+            }
             state().save = successful ? { phase: 'saved', outcome } : model.failed(pending, outcome.status + ': ' + outcome.issues.map(i => i.code).join(', ') + '. Exact retry replays this outcome; cancel draft then refresh to resolve.');
             state().interaction = successful ? { phase: 'idle', selected: state().interaction.selected } : { ...state().interaction, phase: 'error' };
             state().message = successful ? 'Saved revision ' + outcome.revision + (outcome.replayed ? ' (recorded outcome)' : '') : state().save.message;
+            if(reloadError) state().message+='; current image unavailable: '+reloadError.message+'. Navigate or reindex the source.';
             if (successful && state().history.length) api.history();
             fire();
         } catch (error) {
-            if (current(pending.identity)) { state().save = model.failed(pending,String(error.message)); state().interaction = { ...state().interaction, phase: 'error' }; state().pointer=null; fire(); }
+            if (owned()) { state().save = model.failed(attempt,String(error.message)); state().interaction = { ...state().interaction, phase: 'error' }; state().pointer=null; fire(); }
         }
     }
     function submit(operations, operation = 'annotations.apply', extra = {}) {
-        if (state().image.phase !== 'ready' || ['submitting','error'].includes(state().save.phase)) return;
+        if (state().image.phase !== 'ready' || blocked()) return;
+        model.touch(state());
         const id = identity();
         const pending = { ...model.pending({ ...location(), submission_id: bridge.id(), image_id: id.image_id, content_version: id.content_version, ...(operation === 'annotations.apply' ? { operations } : extra) },id,operation), info: { ...project() } };
         save(pending,false);
     }
     const api = {
         open, select, categories, gallery,
+        editView(change) { if(blocked())return; model.touch(state());change();fire(); },
         // Task8 refresh hook: call only for the matching affected image. No focus, scroll, or viewport follow.
-        async refreshImage(id) { if (current(id) && state().image.phase==='ready' && !['submitting','error'].includes(state().save.phase) && state().interaction.phase==='idle') await refreshObjects(id); },
+        async refreshImage(id) {
+            if(!current(id) || state().image.phase!=='ready' || blocked() || state().interaction.phase!=='idle')return;
+            const valid=viewRequest('objects');
+            try{await refreshObjects(id,valid);}catch(error){if(valid())message(error);}
+        },
         async indexPaths() {
-            if (['submitting','error'].includes(state().save.phase)) { message('Resolve pending save before indexing.'); return; }
+            if (blocked()) { message('Resolve pending save before indexing.'); return; }
             const id=identity();
             const text=await env.Dialog.PromptAsync({title:'Explicit image paths — one per line, maximum 200',placeholder:'D:/authorized/image.jpg'});
-            if (!text || !current(id)) return;
+            if (!text || !current(id) || blocked()) return;
             await api.indexBatch(text.split(/\r?\n/).map(p=>p.trim()).filter(Boolean),id);
         },
         async indexBatch(paths,id) {
+            if(blocked() || !current(id))return;
+            model.touch(state());
             if (paths.length > 200) { message('Selected ' + paths.length + ' images. Limit is 200; select a smaller explicit batch. None indexed.'); return; }
             try { const result = await call('images.index',{ paths }); if (current(id)) { state().message = 'Indexed ' + result.entries.length + ' explicit sources.'; await gallery(); } } catch (error) { if (current(id)) message(error); }
         },
         async index() {
-            if (['submitting','error'].includes(state().save.phase)) { message('Resolve pending save before indexing.'); return; }
+            if (blocked()) { message('Resolve pending save before indexing.'); return; }
             const id = identity();
             const paths = await env.Workspace.PickFileAsync({ title: 'Explicit images — maximum 200 per batch', multiple: true, extensions: ['jpg','jpeg','png'] });
-            if (!paths || !current(id)) return;
+            if (!paths || !current(id) || blocked()) return;
             await api.indexBatch(paths,id);
         },
         async history() {
-            if (state().image.phase !== 'ready') return;
+            if (state().image.phase !== 'ready' || blocked() || state().interaction.phase!=='idle') return;
             const id = identity();
-            try { const result = await pages('annotations.history','history',{ image_id: id.image_id }); if (current(id)) { state().history = result.values.slice().reverse(); fire(); } } catch (error) { if (current(id)) message(error); }
+            const valid=viewRequest('history');
+            try { const result = await pages('annotations.history','history',{ image_id: id.image_id },2000,valid); if (result && valid()) { state().history = result.values.slice().reverse(); fire(); } } catch (error) { if (valid()) message(error); }
         },
         undo(target) { submit(null,'annotations.undo',{ revision: target.revision, ordinal: target.ordinal }); },
-        submit, retry() { if (state().save.phase === 'error') save(state().save,true); },
+        submit, retry() { if (state().save.phase === 'error') {model.touch(state());return save(state().save,true);} },
         async cancel() {
-            if (state().save.phase === 'submitting') return;
+            if (model.saveBusy(state().save)) return;
+            model.touch(state());
             if (state().save.phase === 'error') {
                 const pending = state().save;
+                const attempt={...pending,phase:'resolving',stage:'lookup'};
+                const owned=()=>current(pending.identity) && state().save===attempt;
+                state().save=attempt;fire();
+                let outcome;
                 try {
                     // Never abandon an unknown timeout without first checking the durable outcome.
-                    await call('annotations.submission',{submission_id:pending.request.submission_id},pending.info);
-                    if (!current(pending.identity)) return;
-                    await refreshObjects(pending.identity);
-                } catch (error) { message(error); return; }
+                    outcome=(await call('annotations.submission',{submission_id:pending.request.submission_id},pending.info)).outcome;
+                    if (!owned()) return;
+                } catch (error) { if(owned()){state().save=model.failed(attempt,String(error.message));fire();}return; }
+                attempt.stage='reload';attempt.knowledge={phase:'known',outcome};fire();
+                try { await refreshObjects(pending.identity,owned); }
+                catch(error) { if(!owned())return;unavailable(error,outcome);state().message='Draft resolved; current source unavailable: '+error.message+'. Navigate or reindex the source.'; }
+                if(!owned())return;
+                state().save={phase:'idle',resolution:{phase:'known',outcome}};
+                state().interaction={phase:'idle'};fire();return;
             }
             state().save = { phase: 'idle' }; state().interaction = { phase: 'idle' }; fire();
         },
         async refresh() {
-            if (state().project.phase !== 'ready' || ['submitting','error'].includes(state().save.phase)) return;
+            if (state().project.phase !== 'ready' || blocked() || state().interaction.phase!=='idle') return;
             const id=identity();
-            try { await categories(); if(!current(id))return; if(state().image.phase==='ready')await select(state().image.record); await gallery(state().galleryCursor); }
-            catch(error){if(current(id))message(error);}
+            const valid=viewRequest('manualRefresh');
+            try { await categories(valid); if(!valid())return; if(state().image.phase==='ready')await refreshObjects(id,valid); if(!valid())return; await gallery(state().galleryCursor); }
+            catch(error){if(valid())message(error);}
         },
         async export() {
-            if (['submitting','error'].includes(state().save.phase) || state().interaction.phase !== 'idle') { message('Finish or cancel the draft before exporting saved annotations.'); return; }
+            if (blocked() || state().interaction.phase !== 'idle') { message('Finish or cancel the draft before exporting saved annotations.'); return; }
             if (!state().gallery.length) return;
             const id = identity(); const info = { ...project() }; const image_ids = state().gallery.map(i => i.image_id);
             const destination = await env.Dialog.PromptAsync({ title: 'Export these ' + image_ids.length + ' visible images to a NEW directory (no overwrite)', placeholder: 'D:/exports/new-subset' });
-            if (!destination || !current(id)) return;
+            if (!destination || !current(id) || blocked() || state().interaction.phase!=='idle') return;
             try { const result = await call('coco.export',{ image_ids, destination },info); if (current(id)) { state().message = 'Exported ' + result.exported + '/' + result.selected + ' images, ' + result.annotations + ' boxes; failed ' + result.failed + ', unprocessed ' + result.unprocessed + '. Quality not verified.'; fire(); } } catch (error) { if (current(id)) message(error); }
         },
         pointer(type,event,transform) {
-            if (state().image.phase !== 'ready' || ['submitting','error'].includes(state().save.phase)) return;
+            if (state().image.phase !== 'ready' || blocked()) return;
             if (type === 'down' && event.button && !['left','middle'].includes(event.button)) return;
+            if(type==='down')model.touch(state());
             const r = state().image.record;
             state().pointer = { x: event.x, y: event.y, width: env.bounds.width, height: env.bounds.height };
             const result = interaction.step(state().interaction,{ ...event, type: event.cancelled ? 'cancel' : type, tool: event.button === 'middle' ? 'pan' : state().tool },{ width:r.raw_width,height:r.raw_height,category:state().category,objects:state().image.objects,transform });
@@ -196,8 +251,9 @@ exports.create = function (env) {
             state().lastKey=event.keyName;
             if (env.Composer.Focused()) return;
             if (event.keyName === 'Escape') { api.cancel(); return; }
+            if(blocked())return;
             if (event.keyName === 'Delete') api.deleteSelected();
-            if (event.keyName === 'Home') state().transform = { mode: 'fit' };
+            if (event.keyName === 'Home') api.editView(()=>{state().transform = { mode: 'fit' };});
             if (event.keyName === 'ArrowLeft' || event.keyName === 'ArrowRight') {
                 const i = state().gallery.findIndex(r => r.image_id === identity().image_id);
                 const record = state().gallery[i+(event.keyName === 'ArrowRight' ? 1 : -1)]; if (record) select(record);
