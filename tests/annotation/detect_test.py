@@ -19,8 +19,14 @@ def module():
     return result
 
 
-class Helpers(unittest.TestCase):
+class OwnedTempCase(unittest.TestCase):
     def setUp(self):
+        (ROOT / '.runtime/temp').mkdir(parents=True, exist_ok=True)
+
+
+class Helpers(OwnedTempCase):
+    def setUp(self):
+        super().setUp()
         self.detect = module()
 
     def test_strict_json_rejects_duplicates_and_nonfinite(self):
@@ -82,7 +88,7 @@ class Helpers(unittest.TestCase):
                     self.detect.validate_manifest(bad)
 
 
-class Cli(unittest.TestCase):
+class Cli(OwnedTempCase):
     def run_cli(self, *args):
         return subprocess.run([sys.executable, '-I', '-B', str(SCRIPT), *args],
                               capture_output=True, text=True, timeout=20)

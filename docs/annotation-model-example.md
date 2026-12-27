@@ -133,7 +133,17 @@ edit an already-submitted ID's content.
    `& '<authorized-python>' -I -B tests/annotation/verify-detect.py '<run-directory>'`.
    The checker does not import the example converter; it checks literal arithmetic,
    raw dimensions, source hashes/tokens, mapped/unmapped counts and every chunk.
-   It verifies consistency, **not accuracy or trusted model execution**.
+   It reconciles records against the **entire ordered image manifest**, rejects
+   duplicate/unexpected/missing identities or changed metadata, checks raw image IDs
+   and the batch origin's weights-hash source label, and recomputes every status
+   count and overall status. Only an explicitly counted **unstarted suffix** with
+   a structured run error and overall `failed` status may omit records. Explicit
+   per-image failures with error records remain consistency-valid, not processed
+   negatives. Its summary retains the selected denominator, all status counts and
+   overall status even when consistency passes with failed/unstarted work.
+   It verifies consistency, **not successful completion, accuracy or trusted model
+   execution**. A self-consistent report is not independent authentication of its
+   manifest or weights. Do not use Python's `-O`/`-OO`, which disable assertions.
 2. For each listed batch, use
    `annotai_apply {mode:"file",project_id,path:"<selected batch path>"}`.
    Raw/report JSON must **not** be submitted. Capture actual `changed`, `issues`,
@@ -188,4 +198,9 @@ Focused helper/error-CLI tests (stdlib only, no fake heavyweight integration):
 
 ```powershell
 & '<authorized-python>' -I -B tests/annotation/detect_test.py
+& '<authorized-python>' -I -B tests/annotation/verify_detect_test.py
 ```
+
+Both test commands create their project-owned temporary parent if missing; no
+unrelated runtime initialization is required. Authored tiny checker fixtures are
+consistency regressions only, never evidence of model inference.
