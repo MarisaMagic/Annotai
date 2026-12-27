@@ -3,6 +3,165 @@ use annotai_core::annotations::Actor;
 use serde_json::json;
 use support::*;
 
+fn precise_bbox() -> serde_json::Value {
+    json!([0.0009222025521668617, 0.019131928830934657, 0.01, 0.01])
+}
+
+#[test]
+fn precise_snapshot_immediate_create_undo_is_lossless() {
+    let f = Fixture::new();
+    let a = f.apply(
+        "precise-create",
+        json!([f.create(precise_bbox())]),
+        Actor::Agent,
+    );
+    let undo=ok(f.call("annotations.undo",json!({"submission_id":"undo-precise-create","image_id":f.image["image_id"],"content_version":f.image["content_version"],"revision":a["revision"],"ordinal":0})));
+    assert_eq!(undo["status"], "changed", "{undo}");
+    let history = ok(f.call(
+        "annotations.history",
+        json!({"image_id":f.image["image_id"]}),
+    ));
+    assert_eq!(history["history"][0]["after"]["bbox"], precise_bbox());
+    assert_eq!(history["history"][1]["before"]["bbox"], precise_bbox());
+    assert_eq!(f.objects(), json!([]));
+}
+
+#[test]
+fn precise_snapshot_immediate_update_undo_is_lossless() {
+    let f = Fixture::new();
+    let a = f.apply(
+        "create",
+        json!([f.create(json!([0.1, 0.1, 0.01, 0.01]))]),
+        Actor::Agent,
+    );
+    let id = &a["changed"][0]["object_id"];
+    let u = f.apply(
+        "precise-update",
+        json!([f.update(id, 1, precise_bbox())]),
+        Actor::Agent,
+    );
+    let undo=ok(f.call("annotations.undo",json!({"submission_id":"undo-precise-update","image_id":f.image["image_id"],"content_version":f.image["content_version"],"revision":u["revision"],"ordinal":0})));
+    assert_eq!(undo["status"], "changed", "{undo}");
+    assert_eq!(f.objects()[0]["bbox"], json!([0.1, 0.1, 0.01, 0.01]));
+    let history = ok(f.call(
+        "annotations.history",
+        json!({"image_id":f.image["image_id"]}),
+    ));
+    assert_eq!(history["history"][1]["after"]["bbox"], precise_bbox());
+    assert_eq!(history["history"][2]["before"]["bbox"], precise_bbox());
+}
+
+#[test]
+fn precise_snapshot_one_ulp_live_difference_still_blocks_undo() {
+    let f = Fixture::new();
+    let created = f.apply("precise", json!([f.create(precise_bbox())]), Actor::Agent);
+    let id = &created["changed"][0]["object_id"];
+    let x = 0.0009222025521668617_f64;
+    let changed = f64::from_bits(x.to_bits() + 1);
+    // Simulate an independently changed live value without later-history evidence:
+    // strict snapshot comparison itself, not just the history guard, must catch it.
+    f.db()
+        .execute(
+            "UPDATE box_geometries SET x=?1 WHERE object_id=?2",
+            rusqlite::params![changed, id.as_str().unwrap()],
+        )
+        .unwrap();
+    let undo=ok(f.call("annotations.undo",json!({"submission_id":"undo","image_id":f.image["image_id"],"content_version":f.image["content_version"],"revision":created["revision"],"ordinal":0})));
+    assert_eq!(undo["issues"][0]["code"], "undo_dependency_conflict");
+    assert_eq!(
+        f.objects()[0]["bbox"][0].as_f64().unwrap().to_bits(),
+        changed.to_bits()
+    );
+}
+
+fn assert_competing_proposals(update_pair: bool) {
+    for permutation in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let f = Fixture::new();
+        let initial = f.apply(
+            "initial",
+            json!([
+                f.create(json!([0., 0., 0.1, 0.1])),
+                f.create(json!([0.3, 0.3, 0.1, 0.1]))
+            ]),
+            Actor::Agent,
+        );
+        let a = &initial["changed"][0]["object_id"];
+        let b = &initial["changed"][1]["object_id"];
+        let target = if update_pair {
+            json!([0.8, 0.8, 0.1, 0.1])
+        } else {
+            json!([0.5, 0.5, 0.1, 0.1])
+        };
+        let operations = [
+            if update_pair {
+                f.update(b, 1, target.clone())
+            } else {
+                f.create(target.clone())
+            },
+            f.update(a, 1, target),
+            f.create(json!([50., 50., 1., 1.])),
+        ];
+        let ordered: Vec<_> = permutation.iter().map(|i| operations[*i].clone()).collect();
+        let result = f.apply("competing", json!(ordered), Actor::Agent);
+        assert_eq!(
+            result["status"], "partial",
+            "permutation {permutation:?}: {result}"
+        );
+        assert_eq!(result["changed"].as_array().unwrap().len(), 1, "{result}");
+        let expected: Vec<_> = permutation
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| **op != 2)
+            .map(|(i, _)| json!({"operation_index":i,"code":"ambiguous_identity"}))
+            .collect();
+        assert_eq!(
+            result["issues"],
+            json!(expected),
+            "permutation {permutation:?}"
+        );
+        let objects = f.objects();
+        assert_eq!(objects.as_array().unwrap().len(), 3);
+        assert!(objects
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["object_id"] == *a || o["object_id"] == *b)
+            .all(|o| o["version"] == 1));
+        let conflicts = ok(f.call(
+            "annotations.conflicts",
+            json!({"image_id":f.image["image_id"]}),
+        ));
+        let conflicts = conflicts["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 2);
+        for conflict in conflicts {
+            let i = conflict["operation_index"].as_u64().unwrap() as usize;
+            let typed: annotai_core::annotations::Change =
+                serde_json::from_value(ordered[i].clone()).unwrap();
+            assert_eq!(conflict["candidate"], serde_json::to_value(typed).unwrap());
+        }
+        let replay = f.apply("competing", json!(ordered), Actor::Agent);
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["changed"], result["changed"]);
+    }
+}
+
+#[test]
+fn final_proposals_create_update_quarantine_all_permutations() {
+    assert_competing_proposals(false);
+}
+
+#[test]
+fn final_proposals_update_update_quarantine_all_permutations() {
+    assert_competing_proposals(true);
+}
+
 #[test]
 fn white_car_delete_new_bus_retry_reopen_and_saved_conflicts() {
     let f = Fixture::new();

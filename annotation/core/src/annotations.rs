@@ -290,17 +290,7 @@ fn plan(
             if let Some(id) = id {
                 if request.operations.iter().filter(|other|matches!(other,Change::Update{object_id,..}|Change::Delete{object_id,..} if object_id==id)).count()>1 {return Err(error("duplicate_object_operation","Competing operations require separate resolution."));}
             }
-            if let Change::Create { bbox, origin, .. } = op {
-                if actor != Actor::Human
-                    && request.operations.iter().enumerate().any(|(j, other)| {
-                        j != i && matches!(other,Change::Create{bbox:b,..} if overlaps(*bbox,*b))
-                    })
-                {
-                    return Err(error(
-                        "ambiguous_identity",
-                        "Overlapping unbound predictions require resolution.",
-                    ));
-                }
+            if let Change::Create { origin, .. } = op {
                 if let Some(e) = origin.as_ref().and_then(|o| o.external.as_ref()) {
                     if request.operations.iter().filter(|other|matches!(other,Change::Create{origin:Some(o),..} if o.external.as_ref()==Some(e))).count()>1 {return Err(error("external_id_conflict","Competing external identity proposals require resolution."));}
                 }
@@ -365,22 +355,6 @@ fn plan(
                         return Err(error(
                             "ambiguous_identity",
                             "Unbound prediction overlaps an existing or deleted object.",
-                        ));
-                    }
-                    if actor != Actor::Human
-                        && planned.iter().any(|p: &Planned| {
-                            p.after.as_ref().is_some_and(|o| {
-                                let a = o.bbox;
-                                a.0 < bbox.0 + bbox.2
-                                    && bbox.0 < a.0 + a.2
-                                    && a.1 < bbox.1 + bbox.3
-                                    && bbox.1 < a.1 + a.3
-                            })
-                        })
-                    {
-                        return Err(error(
-                            "ambiguous_identity",
-                            "Unbound predictions overlap within the batch.",
                         ));
                     }
                     Ok(Some(Planned {
@@ -499,7 +473,7 @@ fn plan(
             }
         })();
         match result {
-            Ok(Some(p)) => planned.push(p),
+            Ok(Some(p)) => planned.push((i, p)),
             Ok(None) => {}
             Err(e) if e.code == "storage_error" || e.code == "storage_busy" => return Err(e),
             Err(e) => {
@@ -519,6 +493,39 @@ fn plan(
             }
         }
     }
+    // Compare the complete proposed final pair set, never the growing prefix.
+    // Mark every competitor before filtering so input order cannot pick a winner.
+    let mut competing = HashSet::new();
+    if actor != Actor::Human {
+        for (i, (left_index, left)) in planned.iter().enumerate() {
+            for (right_index, right) in planned.iter().skip(i + 1) {
+                if let (Some(a), Some(b)) = (&left.after, &right.after) {
+                    if overlaps(a.bbox, b.bbox) {
+                        competing.insert(*left_index);
+                        competing.insert(*right_index);
+                    }
+                }
+            }
+        }
+    }
+    if !competing.is_empty() {
+        conflict = true;
+    }
+    let planned = planned
+        .into_iter()
+        .filter_map(|(index, p)| {
+            if competing.contains(&index) {
+                issues.push(ApplyIssue {
+                    operation_index: index,
+                    code: "ambiguous_identity".into(),
+                });
+                None
+            } else {
+                Some(p)
+            }
+        })
+        .collect();
+    issues.sort_by_key(|issue| issue.operation_index);
     Ok((planned, issues, conflict))
 }
 

@@ -260,6 +260,110 @@ fn v2_read_only_open_explicit_additive_upgrade_preserves_records_and_deleted_ide
 }
 
 #[test]
+fn legacy_category_restore_uncertainty_refuses_agent_undo_after_real_v2_upgrade() {
+    let f = Fixture::new();
+    let b = ok(f.call(
+        "categories.apply",
+        json!({"operations":[{"op":"create","name":"B"}]}),
+    ))["changed"][0]["category_id"]
+        .clone();
+    let created = f.apply(
+        "create-A",
+        json!([f.create(json!([1., 1., 10., 10.]))]),
+        Actor::Agent,
+    );
+    let id = &created["changed"][0]["object_id"];
+    let reclass=f.apply("reclass-B",json!([{"op":"update","object_id":id,"expected_version":1,"category_id":b,"bbox":[1.,1.,10.,10.]}]),Actor::Agent);
+    let dir = f.root.join("v2-category");
+    std::fs::create_dir(&dir).unwrap();
+    let c = Connection::open(dir.join("project.sqlite3")).unwrap();
+    c.execute_batch(include_str!("../migrations/001_initial.sql"))
+        .unwrap();
+    c.execute_batch(include_str!("../migrations/002_annotations.sql"))
+        .unwrap();
+    c.execute(
+        "ATTACH DATABASE ?1 AS original",
+        [f.root.join(".annotai/project.sqlite3").to_str().unwrap()],
+    )
+    .unwrap();
+    for t in [
+        "project",
+        "sources",
+        "images",
+        "categories",
+        "objects",
+        "box_geometries",
+        "annotation_history",
+    ] {
+        c.execute_batch(&format!("INSERT INTO {t} SELECT * FROM original.{t}"))
+            .unwrap();
+    }
+    c.execute_batch("DETACH DATABASE original").unwrap();
+    // The real v2 format has no category history/actor column. A v2 Human rename
+    // persists only this new name/version and revision, exactly as Task4 did.
+    c.execute(
+        "UPDATE categories SET name='Human renamed A',version=version+1 WHERE category_id=?1",
+        [&f.category],
+    )
+    .unwrap();
+    c.execute("UPDATE project SET revision=revision+1", [])
+        .unwrap();
+    let history_before: Vec<(Option<String>, Option<String>)> = c
+        .prepare("SELECT before_json,after_json FROM annotation_history ORDER BY revision,ordinal")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        ok(f.call("project.open", json!({"management_directory":dir})))["schema_version"],
+        2
+    );
+    ok(f.call("project.upgrade", json!({"management_directory":dir})));
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM category_history", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM category_protection WHERE category_id=?1",
+            [&f.category],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    let u=ok(f.call("annotations.undo",json!({"management_directory":dir,"submission_id":"undo-legacy","image_id":f.image["image_id"],"content_version":f.image["content_version"],"revision":reclass["revision"],"ordinal":0})));
+    assert_eq!(u["status"], "conflict", "{u}");
+    assert_eq!(u["issues"][0]["code"], "undo_category_conflict");
+    assert_eq!(
+        c.query_row(
+            "SELECT category_id FROM objects WHERE object_id=?1",
+            [id.as_str().unwrap()],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        b.as_str().unwrap()
+    );
+    let history_after: Vec<(Option<String>, Option<String>)> = c
+        .prepare("SELECT before_json,after_json FROM annotation_history ORDER BY revision,ordinal")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(history_after, history_before);
+    // A new v3 change has an actual tracking boundary even for legacy categories.
+    let mut p=f.payload("proven-v3",json!([{"op":"update","object_id":id,"expected_version":2,"category_id":b,"bbox":[2.,2.,8.,8.]}]));
+    p["management_directory"] = json!(dir);
+    let edit = ok(f.call("annotations.apply", p));
+    let undo=ok(f.call("annotations.undo",json!({"management_directory":dir,"submission_id":"undo-proven","image_id":f.image["image_id"],"content_version":f.image["content_version"],"revision":edit["revision"],"ordinal":0})));
+    assert_eq!(undo["status"], "changed", "{undo}");
+}
+
+#[test]
 fn fixed_human_process_route_and_payload_override_rejection() {
     let f = Fixture::new();
     let input = request(&f, "human", json!([f.create(json!([1, 1, 10, 10]))]));

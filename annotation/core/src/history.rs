@@ -446,7 +446,12 @@ pub fn undo(
             issue = Some("undo_category_conflict");
         }
         let category_changed:bool=s.connection.query_row("SELECT EXISTS(SELECT 1 FROM category_history WHERE category_id=?1 AND revision>?2)",params![o.category_id,request.revision as i64],|r|r.get(0)).map_err(db_error)?;
-        if category_changed {
+        // v2 targets have no submission/history link and no category tracking
+        // boundary. Migration protection marks prior category state as uncertain,
+        // not proof that it was unchanged since the target. A proven v3 target
+        // has a link and all later category mutations have history.
+        let legacy_category_uncertain:bool=s.connection.query_row("SELECT EXISTS(SELECT 1 FROM category_protection WHERE category_id=?1) AND NOT EXISTS(SELECT 1 FROM annotation_history_links WHERE revision=?2 AND ordinal=?3)",params![o.category_id,request.revision as i64,request.ordinal],|r|r.get(0)).map_err(db_error)?;
+        if category_changed || (actor != Actor::Human && legacy_category_uncertain) {
             issue = Some("undo_category_conflict");
         }
     }
