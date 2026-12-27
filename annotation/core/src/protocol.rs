@@ -101,6 +101,11 @@ impl<'de> Deserialize<'de> for Envelope {
 /// Validate the envelope, then dispatch an operation with its typed payload.
 /// Byte-level ingress limits are enforced by `read_request`, not this typed API.
 pub fn execute(request: Request) -> Response {
+    execute_with_actor(request, crate::annotations::Actor::Agent)
+}
+
+/// Controlled local-call labeling, not authentication or filesystem isolation.
+pub fn execute_with_actor(request: Request, actor: crate::annotations::Actor) -> Response {
     if !valid_request_id(&request.request_id) {
         return invalid_id();
     }
@@ -132,6 +137,10 @@ pub fn execute(request: Request) -> Response {
         | "categories.apply"
         | "annotations.list"
         | "annotations.apply"
+        | "annotations.submission"
+        | "annotations.conflicts"
+        | "annotations.history"
+        | "annotations.undo"
         | "annotations.apply_file" => {
             let result = match request.operation.as_str() {
                 "project.create" => serde_json::from_value(request.payload)
@@ -153,28 +162,28 @@ pub fn execute(request: Request) -> Response {
                     crate::categories::list(p, request.project_id.as_deref())
                 }),
                 "categories.apply" => typed(request.payload, |p| {
-                    crate::categories::apply(
-                        p,
-                        request.project_id.as_deref(),
-                        crate::annotations::Actor::Agent,
-                    )
+                    crate::categories::apply(p, request.project_id.as_deref(), actor)
                 }),
                 "annotations.apply_file" => typed(request.payload, |p| {
-                    crate::annotation_files::apply_file(
-                        p,
-                        request.project_id.as_deref(),
-                        crate::annotations::Actor::Agent,
-                    )
+                    crate::annotation_files::apply_file(p, request.project_id.as_deref(), actor)
                 }),
                 "annotations.list" => typed(request.payload, |p| {
                     crate::annotations::list(p, request.project_id.as_deref())
                 }),
+                "annotations.submission" => typed(request.payload, |p| {
+                    crate::history::submission(p, request.project_id.as_deref())
+                }),
+                "annotations.conflicts" => typed(request.payload, |p| {
+                    crate::history::conflicts(p, request.project_id.as_deref())
+                }),
+                "annotations.history" => typed(request.payload, |p| {
+                    crate::history::list(p, request.project_id.as_deref())
+                }),
+                "annotations.undo" => typed(request.payload, |p| {
+                    crate::history::undo(p, request.project_id.as_deref(), actor)
+                }),
                 "annotations.apply" => typed(request.payload, |p| {
-                    crate::annotations::apply_changes(
-                        p,
-                        request.project_id.as_deref(),
-                        crate::annotations::Actor::Agent,
-                    )
+                    crate::annotations::apply_changes(p, request.project_id.as_deref(), actor)
                 }),
                 _ => serde_json::from_value(request.payload)
                     .map_err(|_| crate::project::invalid_payload())

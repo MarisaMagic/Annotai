@@ -179,8 +179,9 @@ pub fn apply(
         true,
     )?;
     store::require_id(project_id)?;
-    store::require_v2(&store)?;
+    store::require_v3(&store)?;
     let c = &store.connection;
+    let mut history: Vec<(String, Option<Category>, Option<Category>)> = Vec::new();
     let mut changed = Vec::new();
     let mut seen = HashSet::new();
     for operation in request.operations {
@@ -200,6 +201,16 @@ pub fn apply(
                     params![category_id, name, ns, id],
                 )
                 .map_err(db_error)?;
+                history.push((
+                    category_id.clone(),
+                    None,
+                    Some(Category {
+                        category_id: category_id.clone(),
+                        name,
+                        version: 1,
+                        external,
+                    }),
+                ));
                 changed.push(CategoryChange {
                     category_id,
                     version: 1,
@@ -233,6 +244,19 @@ pub fn apply(
                         "Category version does not match.",
                     ));
                 }
+                if actor != crate::annotations::Actor::Human
+                    && c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM category_protection WHERE category_id=?1)",
+                        [&id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(db_error)?
+                {
+                    return Err(error(
+                        "protected_category",
+                        "Only a trusted human may change a human-edited category.",
+                    ));
+                }
                 if let Some(name) = name {
                     if !text(&name) {
                         return Err(invalid_payload());
@@ -257,6 +281,10 @@ pub fn apply(
                         params![name, id],
                     )
                     .map_err(db_error)?;
+                    let mut after = old.clone();
+                    after.name = name;
+                    after.version = version + 1;
+                    history.push((id.clone(), Some(old), Some(after)));
                     changed.push(CategoryChange {
                         category_id: id,
                         version: version + 1,
@@ -277,6 +305,7 @@ pub fn apply(
                     }
                     c.execute("DELETE FROM categories WHERE category_id=?1", [&id])
                         .map_err(db_error)?;
+                    history.push((id.clone(), Some(old), None));
                     changed.push(CategoryChange {
                         category_id: id,
                         version: version + 1,
@@ -291,6 +320,30 @@ pub fn apply(
     } else {
         store::next_revision(&store)?
     };
+    for (ordinal, (id, before, after)) in history.iter().enumerate() {
+        let encode = |v: &Option<Category>| {
+            v.as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|_| invalid_payload())
+        };
+        c.execute(
+            "INSERT INTO category_history VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                revision as i64,
+                ordinal as i64,
+                id,
+                actor.label(),
+                encode(before)?,
+                encode(after)?
+            ],
+        )
+        .map_err(db_error)?;
+        if actor == crate::annotations::Actor::Human {
+            c.execute("INSERT OR IGNORE INTO category_protection VALUES(?1)", [id])
+                .map_err(db_error)?;
+        }
+    }
     c.execute_batch("COMMIT").map_err(db_error)?;
     Ok(ApplyReport {
         project_id: store.info.project_id,

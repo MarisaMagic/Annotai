@@ -80,6 +80,7 @@ pub enum Change {
 pub struct ChangeSet {
     pub workspace_root: String,
     pub management_directory: Option<String>,
+    pub submission_id: String,
     pub image_id: String,
     pub content_version: String,
     pub operations: Vec<Change>,
@@ -99,6 +100,9 @@ pub struct ApplyIssue {
 pub struct ApplyReport {
     pub project_id: String,
     pub revision: u64,
+    pub current_revision: u64,
+    pub submission_id: String,
+    pub replayed: bool,
     pub status: String,
     pub changed: Vec<ObjectChange>,
     pub issues: Vec<ApplyIssue>,
@@ -123,14 +127,18 @@ pub struct ObjectPage {
     pub next_cursor: Option<String>,
 }
 
-struct Source {
+pub(crate) struct Source {
     path: String,
     fingerprint: String,
     width: u32,
     height: u32,
 }
 type SourceRow = (String, Option<String>, String, Option<u32>, Option<u32>);
-fn source(store: &store::Store, image_id: &str, token: &str) -> Result<Source, ProtocolError> {
+pub(crate) fn source(
+    store: &store::Store,
+    image_id: &str,
+    token: &str,
+) -> Result<Source, ProtocolError> {
     if !categories::text(image_id)
         || token.len() != 64
         || !token.bytes().all(|b| b.is_ascii_hexdigit())
@@ -159,7 +167,7 @@ fn source(store: &store::Store, image_id: &str, token: &str) -> Result<Source, P
         height: h.unwrap(),
     })
 }
-fn check_source(source: &Source) -> Result<(), ProtocolError> {
+pub(crate) fn check_source(source: &Source) -> Result<(), ProtocolError> {
     let bytes = crate::images::source_bytes(Path::new(&source.path)).map_err(|_| {
         error(
             "image_unavailable",
@@ -192,7 +200,10 @@ pub(crate) fn object_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ObjectRecord
     })
 }
 pub(crate) const OBJECT_SELECT: &str = "SELECT o.object_id,o.image_id,o.content_version,o.category_id,o.version,o.geometry_type,o.protected,o.origin_json,b.x,b.y,b.width,b.height FROM objects o JOIN box_geometries b ON b.object_id=o.object_id";
-fn load(c: &rusqlite::Connection, id: &str) -> Result<Option<ObjectRecord>, ProtocolError> {
+pub(crate) fn load(
+    c: &rusqlite::Connection,
+    id: &str,
+) -> Result<Option<ObjectRecord>, ProtocolError> {
     c.query_row(
         &format!("{OBJECT_SELECT} WHERE o.object_id=?1"),
         [id],
@@ -251,9 +262,9 @@ pub fn list(request: ListRequest, project_id: Option<&str>) -> Result<ObjectPage
     Ok(page)
 }
 
-struct Planned {
-    before: Option<ObjectRecord>,
-    after: Option<ObjectRecord>,
+pub(crate) struct Planned {
+    pub before: Option<ObjectRecord>,
+    pub after: Option<ObjectRecord>,
 }
 fn plan(
     store: &store::Store,
@@ -266,8 +277,34 @@ fn plan(
     let mut seen = HashSet::new();
     let mut mappings = HashSet::new();
     let mut conflict = false;
+    let overlaps =
+        |a: BBox, b: BBox| a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3;
     for (i, op) in request.operations.iter().enumerate() {
         let result = (|| -> Result<Option<Planned>, ProtocolError> {
+            let id = match op {
+                Change::Update { object_id, .. } | Change::Delete { object_id, .. } => {
+                    Some(object_id)
+                }
+                _ => None,
+            };
+            if let Some(id) = id {
+                if request.operations.iter().filter(|other|matches!(other,Change::Update{object_id,..}|Change::Delete{object_id,..} if object_id==id)).count()>1 {return Err(error("duplicate_object_operation","Competing operations require separate resolution."));}
+            }
+            if let Change::Create { bbox, origin, .. } = op {
+                if actor != Actor::Human
+                    && request.operations.iter().enumerate().any(|(j, other)| {
+                        j != i && matches!(other,Change::Create{bbox:b,..} if overlaps(*bbox,*b))
+                    })
+                {
+                    return Err(error(
+                        "ambiguous_identity",
+                        "Overlapping unbound predictions require resolution.",
+                    ));
+                }
+                if let Some(e) = origin.as_ref().and_then(|o| o.external.as_ref()) {
+                    if request.operations.iter().filter(|other|matches!(other,Change::Create{origin:Some(o),..} if o.external.as_ref()==Some(e))).count()>1 {return Err(error("external_id_conflict","Competing external identity proposals require resolution."));}
+                }
+            }
             let (category, bbox) = match op {
                 Change::Create {
                     category_id, bbox, ..
@@ -313,6 +350,39 @@ fn plan(
                     if let Some(e) = &origin.external {
                         if !mappings.insert((e.namespace.clone(),e.id.clone())) || store.connection.query_row("SELECT EXISTS(SELECT 1 FROM objects WHERE image_id=?1 AND content_version=?2 AND external_namespace=?3 AND external_id=?4)",params![request.image_id,request.content_version,e.namespace,e.id],|r|r.get::<_,bool>(0)).map_err(db_error)? { return Err(error("external_id_conflict","External object mapping already exists.")); }
                     }
+                    if let Some(e) = &origin.external {
+                        if store.connection.query_row("SELECT EXISTS(SELECT 1 FROM annotation_tombstones WHERE image_id=?1 AND content_version=?2 AND external_namespace=?3 AND external_id=?4)",params![request.image_id,request.content_version,e.namespace,e.id],|r|r.get::<_,bool>(0)).map_err(db_error)? { return Err(error("tombstone_conflict","Deleted external identity cannot be recreated.")); }
+                    }
+                    if actor != Actor::Human
+                        && crate::protection::ambiguous(
+                            &store.connection,
+                            &request.image_id,
+                            &request.content_version,
+                            *bbox,
+                            None,
+                        )?
+                    {
+                        return Err(error(
+                            "ambiguous_identity",
+                            "Unbound prediction overlaps an existing or deleted object.",
+                        ));
+                    }
+                    if actor != Actor::Human
+                        && planned.iter().any(|p: &Planned| {
+                            p.after.as_ref().is_some_and(|o| {
+                                let a = o.bbox;
+                                a.0 < bbox.0 + bbox.2
+                                    && bbox.0 < a.0 + a.2
+                                    && a.1 < bbox.1 + bbox.3
+                                    && bbox.1 < a.1 + a.3
+                            })
+                        })
+                    {
+                        return Err(error(
+                            "ambiguous_identity",
+                            "Unbound predictions overlap within the batch.",
+                        ));
+                    }
                     Ok(Some(Planned {
                         before: None,
                         after: Some(ObjectRecord {
@@ -343,8 +413,29 @@ fn plan(
                             "One operation per existing object is allowed in a batch.",
                         ));
                     }
-                    let before = load(&store.connection, object_id)?
-                        .ok_or_else(|| error("object_not_found", "Object does not exist."))?;
+                    let before = match load(&store.connection, object_id)? {
+                        Some(o) => o,
+                        None => {
+                            if let Some((o, _, _)) =
+                                crate::protection::tombstone(&store.connection, object_id)?
+                            {
+                                if o.image_id != request.image_id {
+                                    return Err(error(
+                                        "object_image_mismatch",
+                                        "Object belongs to another image.",
+                                    ));
+                                }
+                                if o.content_version != request.content_version {
+                                    return Err(error(
+                                        "object_source_conflict",
+                                        "Object belongs to another source content version.",
+                                    ));
+                                }
+                                return Err(error("tombstone_conflict", "Object was deleted."));
+                            }
+                            return Err(error("object_not_found", "Object does not exist."));
+                        }
+                    };
                     if before.image_id != request.image_id {
                         return Err(error(
                             "object_image_mismatch",
@@ -373,6 +464,17 @@ fn plan(
                         Change::Update {
                             category_id, bbox, ..
                         } => {
+                            if actor != Actor::Human
+                                && crate::protection::ambiguous(
+                                    &store.connection,
+                                    &request.image_id,
+                                    &request.content_version,
+                                    *bbox,
+                                    Some(object_id),
+                                )?
+                            {
+                                return Err(error("ambiguous_identity","Changed geometry overlaps another existing or deleted identity."));
+                            }
                             if before.category_id == *category_id && before.bbox == *bbox {
                                 return Ok(None);
                             }
@@ -407,6 +509,8 @@ fn plan(
                         | "protected_object"
                         | "external_id_conflict"
                         | "object_source_conflict"
+                        | "tombstone_conflict"
+                        | "ambiguous_identity"
                 );
                 issues.push(ApplyIssue {
                     operation_index: i,
@@ -424,8 +528,24 @@ pub fn apply_changes(
     project_id: Option<&str>,
     actor: Actor,
 ) -> Result<ApplyReport, ProtocolError> {
-    if request.operations.len() > MAX_OPERATIONS {
+    if request.operations.len() > MAX_OPERATIONS || !categories::text(&request.submission_id) {
         return Err(invalid_payload());
+    }
+    // Nonfinite Rust floats have no JSON semantics (serde_json writes null).
+    // Reject before replay so NaN/Inf cannot alias one submission identity.
+    for op in &request.operations {
+        let (bbox, score) = match op {
+            Change::Create { bbox, origin, .. } => {
+                (Some(bbox), origin.as_ref().and_then(|o| o.model_score))
+            }
+            Change::Update { bbox, .. } => (Some(bbox), None),
+            _ => (None, None),
+        };
+        if bbox.is_some_and(|b| ![b.0, b.1, b.2, b.3].iter().all(|v| v.is_finite()))
+            || score.is_some_and(|v| !v.is_finite())
+        {
+            return Err(invalid_payload());
+        }
     }
     let store = store::open(
         &ProjectLocation {
@@ -436,28 +556,84 @@ pub fn apply_changes(
         true,
     )?;
     store::require_id(project_id)?;
-    store::require_v2(&store)?;
+    store::require_v3(&store)?;
+    apply_in_store(request, store, actor)
+}
+
+fn apply_in_store(
+    request: ChangeSet,
+    store: store::Store,
+    actor: Actor,
+) -> Result<ApplyReport, ProtocolError> {
+    let semantics=serde_json::to_string(&serde_json::json!({"kind":"apply","project_id":store.info.project_id,"actor":actor.label(),"image_id":request.image_id,"content_version":request.content_version,"operations":request.operations})).map_err(|_|invalid_payload())?;
+    if let Some(report) = crate::history::replay(&store, &request.submission_id, &semantics)? {
+        return Ok(report);
+    }
     let source = source(&store, &request.image_id, &request.content_version)?;
     check_source(&source)?;
     let (planned, issues, conflict) = plan(&store, &request, &source, actor)?;
-    if !issues.is_empty() {
-        return Ok(ApplyReport {
-            project_id: store.info.project_id,
-            revision: store.info.revision,
-            status: if conflict { "conflict" } else { "rejected" }.into(),
-            changed: Vec::new(),
-            issues,
-        });
-    }
     let revision = if planned.is_empty() {
         store.info.revision
     } else {
         store::next_revision(&store)?
     };
+    let changed = persist(&store, &planned, revision, &request.image_id, actor)?;
+    let report = ApplyReport {
+        project_id: store.info.project_id.clone(),
+        revision,
+        current_revision: revision,
+        submission_id: request.submission_id.clone(),
+        replayed: false,
+        status: if !changed.is_empty() {
+            if issues.is_empty() {
+                "changed"
+            } else {
+                "partial"
+            }
+        } else if !issues.is_empty() {
+            if conflict {
+                "conflict"
+            } else {
+                "rejected"
+            }
+        } else {
+            "noop"
+        }
+        .into(),
+        changed,
+        issues,
+    };
+    crate::history::save(
+        &store,
+        &request.submission_id,
+        &request.image_id,
+        &request.content_version,
+        actor,
+        &semantics,
+        &report,
+        &request.operations,
+        None,
+    )?;
+    store.connection.execute_batch("COMMIT").map_err(db_error)?;
+    Ok(report)
+}
+
+pub(crate) fn persist(
+    store: &store::Store,
+    planned: &[Planned],
+    revision: u64,
+    image_id: &str,
+    actor: Actor,
+) -> Result<Vec<ObjectChange>, ProtocolError> {
     let c = &store.connection;
     let mut changed = Vec::new();
     for (ordinal, p) in planned.iter().enumerate() {
         if let Some(after) = &p.after {
+            c.execute(
+                "DELETE FROM annotation_tombstones WHERE object_id=?1",
+                [&after.object_id],
+            )
+            .map_err(db_error)?;
             let e = after.origin.external.as_ref();
             let origin = serde_json::to_string(&after.origin).map_err(|_| invalid_payload())?;
             c.execute("INSERT INTO objects VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(object_id) DO UPDATE SET category_id=excluded.category_id,version=excluded.version,protected=excluded.protected",params![after.object_id,after.image_id,after.content_version,after.category_id,after.version as i64,after.geometry_type,after.protected,origin,e.map(|e|&e.namespace),e.map(|e|&e.id)]).map_err(db_error)?;
@@ -469,6 +645,7 @@ pub fn apply_changes(
                 deleted: false,
             });
         } else if let Some(before) = &p.before {
+            crate::protection::save_tombstone(c, before, actor.label())?;
             c.execute(
                 "DELETE FROM objects WHERE object_id=?1",
                 [&before.object_id],
@@ -498,7 +675,7 @@ pub fn apply_changes(
             params![
                 revision as i64,
                 ordinal as i64,
-                request.image_id,
+                image_id,
                 id,
                 actor.label(),
                 before,
@@ -507,17 +684,87 @@ pub fn apply_changes(
         )
         .map_err(db_error)?;
     }
-    c.execute_batch("COMMIT").map_err(db_error)?;
-    Ok(ApplyReport {
-        project_id: store.info.project_id,
-        revision,
-        status: if changed.is_empty() {
-            "noop"
-        } else {
-            "changed"
+    Ok(changed)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn actual_sqlite_full_rolls_back_annotation_history_and_outcome() {
+        let root = std::env::temp_dir().join(format!(
+            "annotai-write-full-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        image::RgbImage::from_pixel(100, 80, image::Rgb([1, 2, 3]))
+            .save(root.join("one.png"))
+            .unwrap();
+        let location = || ProjectLocation {
+            workspace_root: root.to_str().unwrap().into(),
+            management_directory: None,
+        };
+        let p = crate::project::create(location(), None).unwrap();
+        let image = crate::images::index(
+            crate::images::IndexRequest {
+                workspace_root: root.to_str().unwrap().into(),
+                management_directory: None,
+                paths: vec!["one.png".into()],
+            },
+            Some(&p.project_id),
+        )
+        .unwrap()
+        .entries
+        .remove(0);
+        let cat: crate::categories::ApplyRequest = serde_json::from_value(
+            json!({"workspace_root":root,"operations":[{"op":"create","name":"thing"}]}),
+        )
+        .unwrap();
+        let cat = crate::categories::apply(cat, Some(&p.project_id), Actor::Agent)
+            .unwrap()
+            .changed
+            .remove(0)
+            .category_id;
+        let s = store::open(&location(), Some(&p.project_id), true).unwrap();
+        let pages: i64 = s
+            .connection
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        s.connection
+            .execute_batch(&format!("PRAGMA max_page_count={pages}"))
+            .unwrap();
+        let operations:Vec<_>=(0..200).map(|i|json!({"op":"create","category_id":cat,"bbox":[(i%20)*5,(i/20)*5,1,1],"origin":{"source_label":"x".repeat(256)}})).collect();
+        let request:ChangeSet=serde_json::from_value(json!({"workspace_root":root,"submission_id":"full","image_id":image.image_id,"content_version":image.content_version,"operations":operations})).unwrap();
+        assert_eq!(
+            apply_in_store(request, s, Actor::Agent).unwrap_err().code,
+            "storage_error"
+        );
+        let s = store::open(&location(), Some(&p.project_id), false).unwrap();
+        assert_eq!(s.info.revision, 2);
+        for t in [
+            "objects",
+            "box_geometries",
+            "annotation_history",
+            "annotation_tombstones",
+            "annotation_submissions",
+            "annotation_conflicts",
+            "annotation_history_links",
+        ] {
+            assert_eq!(
+                s.connection
+                    .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                0,
+                "{t}"
+            );
         }
-        .into(),
-        changed,
-        issues,
-    })
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

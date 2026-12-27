@@ -17,6 +17,7 @@ pub struct FileRequest {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileBatch {
+    pub submission_id: String,
     pub image_id: String,
     pub content_version: String,
     pub operations: Vec<Change>,
@@ -43,7 +44,7 @@ pub fn apply_file(
         },
         project_id,
     )?;
-    if info.schema_version < 2 {
+    if info.schema_version < 3 {
         return Err(error(
             "upgrade_required",
             "Explicit project.upgrade is required for this operation.",
@@ -91,6 +92,7 @@ pub fn apply_file(
     let batch: FileBatch = serde_json::from_slice(&bytes).map_err(|_| invalid_payload())?;
     annotations::apply_changes(
         ChangeSet {
+            submission_id: batch.submission_id,
             workspace_root: location.workspace_root,
             management_directory: location.management_directory,
             image_id: batch.image_id,

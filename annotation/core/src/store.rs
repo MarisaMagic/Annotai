@@ -90,9 +90,14 @@ fn validate(
     template
         .execute_batch(include_str!("../migrations/001_initial.sql"))
         .map_err(db_error)?;
-    if version == 2 {
+    if version >= 2 {
         template
             .execute_batch(include_str!("../migrations/002_annotations.sql"))
+            .map_err(db_error)?;
+    }
+    if version >= 3 {
+        template
+            .execute_batch(include_str!("../migrations/003_protection.sql"))
             .map_err(db_error)?;
     }
     if schema(c)? != schema(&template)? {
@@ -244,6 +249,7 @@ pub(crate) fn create(
     tx.execute_batch(include_str!("../migrations/001_initial.sql"))
         .map_err(db_error)?;
     migrate_v2(&tx)?;
+    migrate_v3(&tx)?;
     tx.execute("INSERT INTO project(singleton,project_id,workspace_root,revision) VALUES(1,lower(hex(randomblob(16))),?1,0)",[path_text(&root)?]).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
     validate(&connection, &root, &management, None)
@@ -251,6 +257,16 @@ pub(crate) fn create(
 
 pub(crate) fn require_v2(store: &Store) -> Result<(), ProtocolError> {
     if store.info.schema_version < 2 {
+        return Err(error(
+            "upgrade_required",
+            "Explicit project.upgrade is required for this operation.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_v3(store: &Store) -> Result<(), ProtocolError> {
+    if store.info.schema_version < 3 {
         return Err(error(
             "upgrade_required",
             "Explicit project.upgrade is required for this operation.",
@@ -275,10 +291,13 @@ pub(crate) fn upgrade(
 ) -> Result<ProjectInfo, ProtocolError> {
     require_id(expected_id)?;
     let store = open(location, expected_id, true)?;
-    if store.info.schema_version == 2 {
+    if store.info.schema_version == 3 {
         return Ok(store.info);
     }
-    migrate_v2(&store.connection)?;
+    if store.info.schema_version == 1 {
+        migrate_v2(&store.connection)?;
+    }
+    migrate_v3(&store.connection)?;
     let (root, management) = project::locations(location)?;
     let info = validate(&store.connection, &root, &management, expected_id)?;
     store.connection.execute_batch("COMMIT").map_err(db_error)?;
@@ -313,9 +332,75 @@ fn migrate_v2(c: &Connection) -> Result<(), ProtocolError> {
         .map_err(db_error)
 }
 
+fn migrate_v3(c: &Connection) -> Result<(), ProtocolError> {
+    c.execute_batch(include_str!("../migrations/003_protection.sql"))
+        .map_err(db_error)?;
+    // v2 did not record category actors; do not invent attribution or allow
+    // unknown prior human names to be overwritten by the next agent run.
+    c.execute(
+        "INSERT INTO category_protection SELECT category_id FROM categories",
+        [],
+    )
+    .map_err(db_error)?;
+    // Preserve v2 deletion identities from the last history entry, without rewriting history.
+    let mut q=c.prepare("SELECT h.before_json,h.actor FROM annotation_history h WHERE h.after_json IS NULL AND h.before_json IS NOT NULL AND NOT EXISTS(SELECT 1 FROM annotation_history n WHERE n.object_id=h.object_id AND (n.revision>h.revision OR (n.revision=h.revision AND n.ordinal>h.ordinal))) AND NOT EXISTS(SELECT 1 FROM objects o WHERE o.object_id=h.object_id)").map_err(db_error)?;
+    let rows = q
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    for (json, actor) in rows {
+        let record: crate::annotations::ObjectRecord = serde_json::from_str(&json)
+            .map_err(|_| error("invalid_project", "Historical object record is malformed."))?;
+        crate::protection::save_tombstone(c, &record, &actor)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v3_migration_disk_full_preserves_v2_schema_and_history() {
+        let c = Connection::open_with_flags(
+            ":memory:",
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_MEMORY,
+        )
+        .unwrap();
+        c.execute_batch(include_str!("../migrations/001_initial.sql"))
+            .unwrap();
+        c.execute_batch(include_str!("../migrations/002_annotations.sql"))
+            .unwrap();
+        c.execute(
+            "INSERT INTO project VALUES(1,'0123456789abcdef0123456789abcdef','root',17)",
+            [],
+        )
+        .unwrap();
+        let before = schema(&c).unwrap();
+        let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA max_page_count={}; BEGIN IMMEDIATE",
+            pages + 2
+        ))
+        .unwrap();
+        assert_eq!(migrate_v3(&c).unwrap_err().code, "storage_error");
+        if !c.is_autocommit() {
+            c.execute_batch("ROLLBACK").unwrap();
+        }
+        assert_eq!(schema(&c).unwrap(), before);
+        assert_eq!(
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            c.query_row("SELECT revision FROM project", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            17
+        );
+    }
     #[test]
     fn migration_disk_full_rolls_back_schema_and_preserves_v1_rows() {
         let path = std::env::temp_dir().join(format!(

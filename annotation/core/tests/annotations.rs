@@ -68,7 +68,15 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
-fn call(op: &str, payload: Value, id: Option<&str>) -> Value {
+fn call(op: &str, mut payload: Value, id: Option<&str>) -> Value {
+    // Legacy Task4 callers now explicitly identify each independent test submission.
+    if op == "annotations.apply" {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        payload["submission_id"] = json!(format!(
+            "legacy-test-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+    }
     serde_json::to_value(execute(Request {
         version: 1,
         request_id: "annotations-test".into(),
@@ -127,7 +135,7 @@ fn fractional_box_stable_identity_versions_noop_and_atomic_history() {
 }
 
 #[test]
-fn invalid_geometry_categories_versions_and_wrong_image_reject_whole_batch() {
+fn invalid_geometry_categories_versions_and_wrong_image_preserve_safe_subset() {
     let f = Fixture::new();
     let c = f.category("cell");
     for b in [
@@ -139,7 +147,7 @@ fn invalid_geometry_categories_versions_and_wrong_image_reject_whole_batch() {
         json!([0, 7, 1, 2]),
         json!([1e308, 0, 1e308, 1]),
     ] {
-        let r = f.apply(json!([add(&c, bbox()), add(&c, b)]));
+        let r = f.apply(json!([add(&c, b)]));
         assert_eq!(r["status"], "rejected", "{r}");
         assert_eq!(r["issues"][0]["code"], "invalid_geometry");
     }
@@ -200,7 +208,11 @@ fn flat_categories_stable_rename_mapping_conflict_referenced_delete_and_pages() 
 fn bounded_pages_batches_and_strict_actor_payload() {
     let f = Fixture::new();
     let c = f.category("thing");
-    f.apply(json!([add(&c, bbox()), add(&c, bbox()), add(&c, bbox())]));
+    f.apply(json!([
+        add(&c, json!([0, 0, 1, 1])),
+        add(&c, json!([2, 0, 1, 1])),
+        add(&c, json!([4, 0, 1, 1]))
+    ]));
     let p = f.objects(json!({"limit":2}));
     assert_eq!(p["objects"].as_array().unwrap().len(), 2);
     let next = f.objects(json!({"limit":2,"cursor":p["next_cursor"]}));
@@ -317,7 +329,7 @@ fn explicit_v1_upgrade_preserves_identity_index_revision_and_reopens() {
         1
     );
     let p = ok(call("project.upgrade", loc.clone(), Some(&f.id)));
-    assert_eq!(p["schema_version"], 2);
+    assert_eq!(p["schema_version"], 3);
     assert_eq!(p["revision"], 17);
     assert_eq!(p["project_id"], f.id);
     assert_eq!(ok(call("project.open", loc.clone(), Some(&f.id))), p);
@@ -349,7 +361,7 @@ fn trusted_human_protection_origin_and_external_mapping_cannot_be_forged() {
         f.apply(json!([op]))["issues"][0]["code"],
         "external_id_conflict"
     );
-    let changes:ChangeSet=serde_json::from_value(json!({"workspace_root":f.root,"image_id":f.image["image_id"],"content_version":f.image["content_version"],"operations":[{"op":"update","object_id":id,"expected_version":1,"category_id":c2,"bbox":[0,0,3,3]}]})).unwrap();
+    let changes:ChangeSet=serde_json::from_value(json!({"submission_id":"human-edit","workspace_root":f.root,"image_id":f.image["image_id"],"content_version":f.image["content_version"],"operations":[{"op":"update","object_id":id,"expected_version":1,"category_id":c2,"bbox":[0,0,3,3]}]})).unwrap();
     apply_changes(changes, Some(&f.id), Actor::Human).unwrap();
     let page = f.objects(json!({}));
     let o = &page["objects"][0];
@@ -392,6 +404,13 @@ fn nonfinite_geometry_typed_api_is_rejected_without_writes() {
     ] {
         let r = apply_changes(
             ChangeSet {
+                submission_id: format!(
+                    "nonfinite-{}",
+                    b.0.to_bits()
+                        .wrapping_add(b.1.to_bits())
+                        .wrapping_add(b.2.to_bits())
+                        .wrapping_add(b.3.to_bits())
+                ),
                 workspace_root: f.root.to_str().unwrap().into(),
                 management_directory: None,
                 image_id: f.image["image_id"].as_str().unwrap().into(),
@@ -404,12 +423,52 @@ fn nonfinite_geometry_typed_api_is_rejected_without_writes() {
             },
             Some(&f.id),
             Actor::Agent,
-        )
-        .unwrap();
-        assert_eq!(r.status, "rejected");
-        assert_eq!(r.issues[0].code, "invalid_geometry");
+        );
+        if [b.0, b.1, b.2, b.3].iter().all(|v| v.is_finite()) {
+            let r = r.unwrap();
+            assert_eq!(r.status, "rejected");
+            assert_eq!(r.issues[0].code, "invalid_geometry");
+        } else {
+            assert_eq!(r.unwrap_err().code, "invalid_payload");
+        }
     }
     assert_eq!(f.objects(json!({}))["objects"], json!([]));
+}
+
+#[test]
+fn nonfinite_typed_payloads_cannot_alias_in_submission_semantics() {
+    use annotai_core::{
+        annotations::{apply_changes, Actor, Change, ChangeSet},
+        geometry::BBox,
+    };
+    let f = Fixture::new();
+    let category = f.category("point");
+    for value in [f64::NAN, f64::INFINITY] {
+        let result = apply_changes(
+            ChangeSet {
+                workspace_root: f.root.to_str().unwrap().into(),
+                management_directory: None,
+                submission_id: "nonfinite".into(),
+                image_id: f.image["image_id"].as_str().unwrap().into(),
+                content_version: f.image["content_version"].as_str().unwrap().into(),
+                operations: vec![Change::Create {
+                    category_id: category.clone(),
+                    bbox: BBox(value, 0., 1., 1.),
+                    origin: None,
+                }],
+            },
+            Some(&f.id),
+            Actor::Agent,
+        );
+        assert_eq!(result.unwrap_err().code, "invalid_payload");
+    }
+    assert_eq!(
+        f.db()
+            .query_row("SELECT count(*) FROM annotation_submissions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -593,7 +652,7 @@ fn upgrade_commit_busy_rolls_back_partial_migration_and_can_retry() {
     );
     assert_eq!(
         ok(call("project.upgrade", loc, Some(&f.id)))["schema_version"],
-        2
+        3
     );
     assert_eq!(
         c.query_row("SELECT revision FROM project", [], |r| r.get::<_, i64>(0))
@@ -607,7 +666,7 @@ fn bounded_explicit_file_ingestion_uses_same_validation_and_cannot_select_actor(
     let f = Fixture::new();
     let c = f.category("thing");
     let path = f.root.join("batch.json");
-    let batch = json!({"image_id":f.image["image_id"],"content_version":f.image["content_version"],"operations":[add(&c,bbox())]});
+    let batch = json!({"submission_id":"file-1","image_id":f.image["image_id"],"content_version":f.image["content_version"],"operations":[add(&c,bbox())]});
     std::fs::write(&path, serde_json::to_vec(&batch).unwrap()).unwrap();
     let r = ok(f.call("annotations.apply_file", json!({"path":"batch.json"})));
     assert_eq!(r["status"], "changed");
@@ -642,7 +701,7 @@ fn bounded_explicit_file_ingestion_uses_same_validation_and_cannot_select_actor(
 fn executable_annotation_changes_survive_restart_and_fix_actor_to_agent() {
     let f = Fixture::new();
     let c = f.category("thing");
-    let payload = json!({"version":1,"request_id":"child-box","operation":"annotations.apply","project_id":f.id,"payload":{"workspace_root":f.root,"image_id":f.image["image_id"],"content_version":f.image["content_version"],"operations":[add(&c,bbox())]}});
+    let payload = json!({"version":1,"request_id":"child-box","operation":"annotations.apply","project_id":f.id,"payload":{"submission_id":"child-box","workspace_root":f.root,"image_id":f.image["image_id"],"content_version":f.image["content_version"],"operations":[add(&c,bbox())]}});
     let out = common::run(&serde_json::to_vec(&payload).unwrap(), Some(&f.root));
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
@@ -656,6 +715,10 @@ fn executable_annotation_changes_survive_restart_and_fix_actor_to_agent() {
         .as_object_mut()
         .unwrap()
         .remove("operations");
+    query["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("submission_id");
     let out = common::run(&serde_json::to_vec(&query).unwrap(), Some(&f.root));
     assert!(out.status.success());
     let p = ok(serde_json::from_slice(&out.stdout).unwrap());

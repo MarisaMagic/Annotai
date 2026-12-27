@@ -1,10 +1,19 @@
-use annotai_core::execute;
 use annotai_core::protocol::read_request;
+use annotai_core::{annotations::Actor, execute_with_actor};
 use std::io::{self, Write};
 
 fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let actor = match args.as_slice() {
+        [] => Actor::Agent,
+        [flag, value] if flag == "--actor" && value == "human" => Actor::Human,
+        _ => {
+            eprintln!("annotai-core: unsupported arguments");
+            return std::process::ExitCode::from(2);
+        }
+    };
     let response = match read_request(io::stdin().lock()) {
-        Ok(request) => execute(request),
+        Ok(request) => execute_with_actor(request, actor),
         Err(response) => response,
     };
     let status = match response.error.as_ref() {
