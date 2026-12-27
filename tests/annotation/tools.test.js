@@ -70,5 +70,35 @@ await check('rebinding during await cannot signal old completion into new projec
     f.pending[0]({project_id:'p',submission_id:'s',status:'changed'});await work;
     assert.equal(f.notifications.length,0);
 });
+await check('malformed dataset initialization rejects supplied values before any host or core call',async()=>{
+    const invalid=[];
+    for(const action of ['create','open']){
+        for(const field of ['project_id','management_directory','options']){
+            for(const value of [false,0,'',[],null])invalid.push({action,[field]:value});
+        }
+        invalid.push({action,options:{path:'not-init'}},{action,options:'invalid'});
+    }
+    invalid.push(null,[],false,0,'',{action:false},{action:[]},{action:'unknown'},{action:'create',project_id:false,management_directory:false,options:false});
+    for(const args of invalid){
+        const f=runtimeFixture();let hostCalls=0;
+        const api=tools.create({Sessions:{List(){hostCalls++;return [];}}},{call(){f.calls.push('core');}},'http://127.0.0.1:28994');
+        await assert.rejects(()=>api.dataset(args,f.context),String(JSON.stringify(args)));
+        assert.equal(hostCalls,0,'host read for '+JSON.stringify(args));
+        assert.equal(f.calls.length,0,'core call for '+JSON.stringify(args));
+    }
+    const f=runtimeFixture();
+    await f.api.dataset({action:'create'},f.context);
+    assert.equal(f.calls.at(-1).op,'project.create');
+    assert.equal(f.calls.at(-1).id,undefined);
+    await f.api.dataset({action:'open',project_id:'p',management_directory:'D:/alternate',options:{}},f.context);
+    assert.equal(f.calls.at(-1).id,'p');
+    assert.equal(f.calls.at(-1).payload.management_directory,'D:/alternate');
+});
+await check('Agent bridge optional project identity omits only explicit absence',()=>{
+    const b=require('../../annotation/gui/agent_bridge');
+    for(const absent of [undefined,null])assert.equal('project_id' in JSON.parse(b.spec('D:/core.exe','project.open',{},absent,'r').stdin),false);
+    for(const invalid of [false,0,'',[],{}])assert.throws(()=>b.spec('D:/core.exe','project.create',{},invalid,'r'));
+    assert.equal(JSON.parse(b.spec('D:/core.exe','project.open',{},'p','r').stdin).project_id,'p');
+});
 console.log('GUI tools: '+checks+' checks passed, '+failures+' failed');
 if(failures)process.exitCode=1;

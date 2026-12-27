@@ -19,7 +19,7 @@ try {
     # Break caught: arbitrary ambient plugin path overrides the trusted repository plugin.
     $plugin = Join-Path $root 'annotation/gui'
     New-Item -ItemType Directory -Force -Path $plugin | Out-Null
-    foreach ($file in @('plugin.toml','init.js','panel.js','viewport.js','canvas.js','interaction.js','gallery.js','categories.js','bridge.js','agent_bridge.js','tools.js','project_state.js','actions.js','locales/en.json','locales/zh-CN.json')) {
+    foreach ($file in @('plugin.toml','init.js','panel.js','viewport.js','canvas.js','interaction.js','gallery.js','categories.js','bridge.js','agent_bridge.js','tools.js','notifications.js','project_state.js','actions.js','locales/en.json','locales/zh-CN.json')) {
         $path = Join-Path $plugin $file
         New-Item -ItemType Directory -Force -Path (Split-Path $path -Parent) | Out-Null
         [IO.File]::WriteAllText($path, 'fixture')

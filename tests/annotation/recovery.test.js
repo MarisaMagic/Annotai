@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const actions = require('../../annotation/gui/actions');
 const model = require('../../annotation/gui/project_state');
 const gallery = require('../../annotation/gui/gallery');
+let notifications; try { notifications=require('../../annotation/gui/notifications'); } catch { notifications={}; }
 function deferred() { let resolve, reject; const promise = new Promise((a,b) => { resolve=a; reject=b; }); return {promise,resolve,reject}; }
 async function flush() { for(let i=0;i<12;i++) await Promise.resolve(); }
 function setup() {
@@ -18,6 +19,107 @@ function setup() {
 }
 const tests=[];
 function test(name,fn){tests.push({name,fn});}
+function notifyIndex(env,record,revision=2) {
+    env.route={serverId:'private',sessionId:'caller',directory:'D:/root'};
+    return notifications.deliver([env],{serverId:'private',targetId:'caller',root:'D:/root',management:'D:/management',projectId:'p'},null,{entries:[record],revision},'images.index');
+}
+function sourceCore(env,calls,record) {
+    env.bridge.call=async(op,payload)=>{
+        calls.push({op,payload});
+        if(op==='images.list')return {images:[record],revision:2,next_cursor:null};
+        if(op==='images.preview')return {width:record.raw_width,height:record.raw_height,encoded:[1]};
+        if(op==='annotations.list'){
+            if(payload.content_version!==record.content_version)throw new Error('source_version_conflict');
+            return {objects:[{object_id:'new-source-box'}],revision:2,next_cursor:null};
+        }
+        return {categories:[],revision:2,next_cursor:null};
+    };
+}
+test('production index notification replaces old token pixels dimensions geometry and refreshes gallery',async()=>{
+    const {env,s,calls}=setup(),transform=s.transform;
+    const record={...s.image.record,content_version:'v2',raw_width:200,raw_height:300};sourceCore(env,calls,record);
+    await notifyIndex(env,record);
+    assert.equal(s.image.phase,'ready');assert.equal(s.image.record.content_version,'v2');assert.equal(s.image.preview.height,300);
+    assert.equal(s.image.objects[0].object_id,'new-source-box');assert.equal(s.gallery[0].content_version,'v2');assert.equal(s.transform,transform);
+    assert(!calls.some(c=>c.op==='annotations.list'&&c.payload.content_version==='v'));
+});
+test('production index unavailable null token clears old editable pixels and still updates gallery',async()=>{
+    const {env,s,calls}=setup();env.selected.put('a','old-handle',400);
+    const record={...s.image.record,content_version:null,status:'unavailable',reason:'source_missing'};sourceCore(env,calls,record);
+    await notifyIndex(env,record);
+    assert.equal(s.image.phase,'error');assert.equal(s.image.record.content_version,null);assert.equal(s.image.objects,undefined);
+    assert.equal(env.selected.get('a'),undefined);assert.equal(s.gallery[0].status,'unavailable');assert(!calls.some(c=>c.op==='annotations.list'));
+});
+for(const phase of ['draw','submitting','error','resolving'])test('index during '+phase+' retains Human ownership and exposes pending source then resolves',async()=>{
+    const {env,s,calls,failed}=setup();
+    if(phase==='draw'){s.interaction={phase:'draw',bbox:[1,2,3,4]};}
+    else {failed();s.save.phase=phase;}
+    const owner=s.save,draft=s.interaction,epoch=s.editEpoch,id=model.identity(s);
+    const record={...s.image.record,content_version:'v2',raw_width:200,raw_height:300};sourceCore(env,calls,record);
+    await notifyIndex(env,record);
+    assert.equal(s.save,owner);assert.equal(s.interaction,draft);assert.equal(s.editEpoch,epoch);assert.deepEqual(model.identity(s),id);
+    assert.equal(s.sourceUpdate.record.content_version,'v2');assert.equal(s.gallery[0].content_version,'v2');
+    env.actions.submit([]);assert(!calls.some(c=>c.op==='annotations.apply'));
+    if(phase==='submitting'||phase==='resolving'){s.save={...owner,phase:'error'};}
+    const base=env.bridge.call;env.bridge.call=async(op,p)=>{if(op==='annotations.submission'){calls.push({op,payload:p});return {outcome:null};}return base(op,p);};
+    await env.actions.cancel();
+    assert.equal(s.save.phase,'idle');assert.equal(s.image.phase,'ready');assert.equal(s.image.record.content_version,'v2');assert.equal(s.sourceUpdate,null);
+    if(phase!=='draw')assert(calls.some(c=>c.op==='annotations.submission'));
+});
+test('same token production index refreshes current objects without resetting selection or viewport',async()=>{
+    const {env,s,calls}=setup(),transform=s.transform;s.interaction.selected='x';const record={...s.image.record};sourceCore(env,calls,record);
+    await notifyIndex(env,record);
+    assert.equal(s.image.phase,'ready');assert.equal(s.image.objects[0].object_id,'new-source-box');assert.equal(s.transform,transform);assert.equal(s.interaction.selected,'x');
+});
+test('source reload completing after newer index cannot repaint previous token',async()=>{
+    const {env,s,calls}=setup(),first=deferred();const v2={...s.image.record,content_version:'v2'},v3={...s.image.record,content_version:'v3'};
+    sourceCore(env,calls,v3);const base=env.bridge.call;env.bridge.call=async(op,p)=>op==='images.preview'&&p.content_version==='v2'?first.promise:base(op,p);
+    const old=notifyIndex(env,v2);await flush();await notifyIndex(env,v3);
+    first.resolve({width:100,height:100,encoded:[2]});await old;
+    assert.equal(s.image.record.content_version,'v3');assert.equal(s.image.phase,'ready');
+});
+test('index during actual submitting save retains owner then completion reloads new source',async()=>{
+    const {env,s,calls}=setup(),apply=deferred();const record={...s.image.record,content_version:'v2',raw_width:200};
+    sourceCore(env,calls,record);const base=env.bridge.call;env.bridge.call=async(op,p)=>op==='annotations.apply'?apply.promise:base(op,p);
+    env.actions.submit([]);const owner=s.save,epoch=s.editEpoch;
+    await notifyIndex(env,record);assert.equal(s.save,owner);assert.equal(s.editEpoch,epoch);
+    apply.resolve({status:'changed',revision:2,issues:[]});await flush();await flush();
+    assert.equal(s.save.phase,'saved');assert.equal(s.image.phase,'ready');assert.equal(s.image.record.content_version,'v2');
+});
+test('index during actual resolving lookup preserves owner until durable lookup releases source',async()=>{
+    const {env,s,calls,failed}=setup(),lookup=deferred();failed();const record={...s.image.record,content_version:'v2'};
+    sourceCore(env,calls,record);const base=env.bridge.call;env.bridge.call=async(op,p)=>op==='annotations.submission'?lookup.promise:base(op,p);
+    const cancel=env.actions.cancel(),owner=s.save,epoch=s.editEpoch;
+    await notifyIndex(env,record);assert.equal(s.save,owner);assert.equal(s.editEpoch,epoch);assert.equal(s.image.record.content_version,'v');
+    lookup.resolve({outcome:null});await cancel;
+    assert.equal(s.save.phase,'idle');assert.equal(s.image.record.content_version,'v2');assert.equal(s.image.phase,'ready');
+});
+test('new source preview failure still refreshes gallery and cannot leave old geometry editable',async()=>{
+    const {env,s,calls}=setup();const record={...s.image.record,content_version:'v2'};
+    sourceCore(env,calls,record);const base=env.bridge.call;env.bridge.call=async(op,p)=>{if(op==='images.preview'&&p.max_side===undefined)throw new Error('source_changed');return base(op,p);};
+    await notifyIndex(env,record);
+    assert.equal(s.image.phase,'error');assert.equal(s.image.objects,undefined);assert.equal(s.gallery[0].content_version,'v2');
+});
+test('source load invalidated by editing epoch stays explicitly unavailable and can refresh again',async()=>{
+    const {env,s,calls}=setup(),preview=deferred();const record={...s.image.record,content_version:'v2'};
+    sourceCore(env,calls,record);const base=env.bridge.call;let first=true;
+    env.bridge.call=async(op,p)=>{if(op==='images.preview'&&p.max_side===undefined&&first){first=false;return preview.promise;}return base(op,p);};
+    const task=notifyIndex(env,record);await flush();model.touch(s);
+    preview.resolve({width:100,height:100,encoded:[1]});await task;
+    assert.equal(s.image.phase,'error');assert.equal(s.sourceUpdate.phase,'pending');
+    await env.actions.refresh();assert.equal(s.image.phase,'ready');assert.equal(s.image.record.content_version,'v2');assert.equal(s.sourceUpdate,null);
+});
+test('notification refuses other project and targeted source completion cannot repaint switched image',async()=>{
+    const {env,s,calls}=setup(),preview=deferred();const record={...s.image.record,content_version:'v2'};
+    sourceCore(env,calls,record);env.route={serverId:'private',sessionId:'caller'};
+    await notifications.deliver([env],{serverId:'other',targetId:'caller',root:'D:/root',management:'D:/management',projectId:'p'},null,{entries:[record]},'images.index');
+    assert.equal(calls.length,0);
+    const base=env.bridge.call;env.bridge.call=async(op,p)=>op==='images.preview'&&p.max_side===undefined?preview.promise:base(op,p);
+    const task=notifyIndex(env,record);await flush();
+    s.generation++;s.image={phase:'ready',record:{image_id:'b',content_version:'vb'},objects:[{object_id:'b-box'}]};
+    preview.resolve({width:100,height:100,encoded:[1]});await task;
+    assert.equal(s.image.record.image_id,'b');assert.equal(s.image.objects[0].object_id,'b-box');
+});
 test('Agent conflict notification preserves resolving Human owner and gesture while surfacing conflict-only outcome',async()=>{
     const {env,s,failed}=setup();failed();s.save.phase='resolving';const owner=s.save,draft=s.interaction,epoch=s.editEpoch;
     await env.actions.externalUpdate(model.identity(s),{status:'conflict',revision:1,issues:[{code:'protected_object'}],submission_id:'agent'});

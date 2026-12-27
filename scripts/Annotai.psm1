@@ -77,7 +77,7 @@ function Get-AnnotaiDesktopArguments {
     if ($Annotation) {
         if (-not $Root) { throw 'Annotation plugin root is missing.' }
         $plugin = [IO.Path]::GetFullPath((Join-Path $Root 'annotation\gui'))
-        foreach ($file in @('plugin.toml','init.js','panel.js','viewport.js','canvas.js','interaction.js','gallery.js','categories.js','bridge.js','agent_bridge.js','tools.js','project_state.js','actions.js','locales/en.json','locales/zh-CN.json')) {
+        foreach ($file in @('plugin.toml','init.js','panel.js','viewport.js','canvas.js','interaction.js','gallery.js','categories.js','bridge.js','agent_bridge.js','tools.js','notifications.js','project_state.js','actions.js','locales/en.json','locales/zh-CN.json')) {
             if (-not (Test-Path -LiteralPath (Join-Path $plugin $file) -PathType Leaf)) { throw "Annotation plugin is missing $file at $plugin." }
         }
         $core = [IO.Path]::GetFullPath((Join-Path $Root '.runtime\annotation-core\target\debug\annotai-core.exe'))

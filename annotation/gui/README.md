@@ -135,6 +135,10 @@ Tool arguments (unknown/authority fields rejected; core typed payloads authorita
   timeout means unknown; query submission ID, then resend exact semantics only if absent.
 - `annotai_dataset {action,project_id?,management_directory?,options?}`. Create/open
   canonical caller workspace, optional explicit management directory, returns project ID.
+  Optional fields may be **omitted**, but supplied project/management IDs must be
+  nonempty strings; `null`, `false`, `0`, empty strings and arrays are refused before
+  any host/core call. `options` must be an object when supplied (`{}` only for
+  create/open), never a falsy alias for defaults. Omitted management selects `.annotai`.
   Other actions require that exact project ID; options are:
   `check {}`, `index {paths}`, `classes {operations}`, `inspect_coco {path,image_root}`,
   `import_coco {path,image_root,source_namespace,submission_id,images,categories}`,
@@ -162,3 +166,14 @@ Agent updates cannot clear submitting/error/resolving Human drafts, change selec
 focus or viewport. Conflict-only outcomes are signaled even without revision advance.
 Pending Human drafts remain in-memory only, not crash-durable. Actual native transport,
 backend registry and authorized multimodal model verification are distinct evidence levels.
+
+Reindex notifications match stable image IDs **even when the token becomes different
+or null**. The gallery refresh is independent of old-token object loads. An idle
+selected image releases old pixels/geometry and loads the actual indexed record/token,
+dimensions, bounded preview and current objects, or becomes explicitly unavailable.
+Viewport is preserved. Active Human gestures/submitting/error/resolving saves retain
+their exact old request/identity/draft and expose a pending source-change warning;
+new annotation writes/pointer commits are blocked. Explicit Cancel (and the existing
+durable outcome lookup when uncertain), or a successful in-flight save completion,
+releases ownership before guarded new-source reconciliation. It never rebinds a Human
+request to the new token or bypasses core source-version validation.
