@@ -261,7 +261,17 @@ pub fn index(
     })
 }
 
-pub fn list(request: ListRequest, project_id: Option<&str>) -> Result<ImagePage, ProtocolError> {
+struct PageSnapshot {
+    project_id: String,
+    revision: u64,
+    items: Vec<(ImageRecord, Option<String>)>,
+    next_cursor: Option<String>,
+}
+
+fn materialize_page(
+    request: ListRequest,
+    project_id: Option<&str>,
+) -> Result<PageSnapshot, ProtocolError> {
     let limit = request.limit.unwrap_or(DEFAULT_PAGE_SIZE);
     if limit == 0 || limit > MAX_PAGE_SIZE {
         return Err(invalid_payload());
@@ -326,27 +336,143 @@ pub fn list(request: ListRequest, project_id: Option<&str>) -> Result<ImagePage,
     let mut items = rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?;
     let more = items.len() > limit as usize;
     items.truncate(limit as usize);
-    let mut images = Vec::new();
-    for (mut image, fingerprint) in items {
-        match source_bytes(Path::new(&image.source_path)) {
-            Err(reason) => unavailable(&mut image, reason),
-            Ok(bytes) => {
-                if fingerprint.as_deref() != Some(digest(&[b"content-v1", &bytes]).as_str()) {
-                    unavailable(&mut image, "source_changed");
-                }
-            }
-        }
-        images.push(image);
-    }
     let next_cursor = if more {
-        images.last().map(|r| format!("{prefix}{}", r.image_id))
+        items.last().map(|(r, _)| format!("{prefix}{}", r.image_id))
     } else {
         None
     };
-    Ok(ImagePage {
-        project_id: store.info.project_id,
-        revision: store.info.revision,
-        images,
+    drop(query);
+    let project_id = store.info.project_id;
+    let revision = store.info.revision;
+    // The read-only transaction and connection end here. Source hashing must
+    // not retain a rollback-journal reader lock or block writer commits.
+    drop(store.connection);
+    Ok(PageSnapshot {
+        project_id,
+        revision,
+        items,
         next_cursor,
     })
+}
+
+fn check_source(image: &mut ImageRecord, fingerprint: Option<&str>) {
+    match source_bytes(Path::new(&image.source_path)) {
+        Err(reason) => unavailable(image, reason),
+        Ok(bytes) => {
+            if fingerprint != Some(digest(&[b"content-v1", &bytes]).as_str()) {
+                unavailable(image, "source_changed");
+            }
+        }
+    }
+}
+
+pub fn list(request: ListRequest, project_id: Option<&str>) -> Result<ImagePage, ProtocolError> {
+    let snapshot = materialize_page(request, project_id)?;
+    let mut images = Vec::new();
+    for (mut image, fingerprint) in snapshot.items {
+        check_source(&mut image, fingerprint.as_deref());
+        images.push(image);
+    }
+    Ok(ImagePage {
+        project_id: snapshot.project_id,
+        revision: snapshot.revision,
+        images,
+        next_cursor: snapshot.next_cursor,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn writer_commits_during_page_source_checks_without_waiting_for_them() {
+        let started = Instant::now();
+        let root = std::env::temp_dir().join(format!(
+            "annotai-page-lock-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        for name in ["one.png", "two.png"] {
+            image::RgbImage::from_pixel(2, 3, image::Rgb([1, 2, 3]))
+                .save(root.join(name))
+                .unwrap();
+        }
+        let workspace_root = root.to_str().unwrap().to_owned();
+        let info = project::create(
+            ProjectLocation {
+                workspace_root: workspace_root.clone(),
+                management_directory: None,
+            },
+            None,
+        )
+        .unwrap();
+        index(
+            IndexRequest {
+                workspace_root: workspace_root.clone(),
+                management_directory: None,
+                paths: vec!["one.png".into(), "two.png".into()],
+            },
+            Some(&info.project_id),
+        )
+        .unwrap();
+        let mut snapshot = materialize_page(
+            ListRequest {
+                workspace_root,
+                management_directory: None,
+                cursor: None,
+                limit: Some(1),
+            },
+            Some(&info.project_id),
+        )
+        .unwrap();
+        assert_eq!(snapshot.revision, 1);
+        assert!(snapshot.next_cursor.is_some());
+        let (record, fingerprint) = &mut snapshot.items[0];
+        check_source(record, fingerprint.as_deref());
+        assert_eq!(record.status, "ready");
+        // Pause the actual production source-check phase after one check. A
+        // separate rollback-journal writer must commit before it resumes.
+        let db = root.join(".annotai/project.sqlite3");
+        let writer = std::thread::spawn(move || {
+            let c = rusqlite::Connection::open(db).unwrap();
+            assert_eq!(
+                c.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "delete"
+            );
+            c.busy_timeout(Duration::from_millis(200)).unwrap();
+            c.execute_batch("BEGIN IMMEDIATE; UPDATE project SET revision=revision+1; COMMIT")?;
+            c.query_row("SELECT revision FROM project", [], |r| r.get::<_, i64>(0))
+        });
+        let committed = writer.join().unwrap();
+        assert!(
+            committed.is_ok(),
+            "writer commit must not wait for source checks: {committed:?}"
+        );
+        assert_eq!(committed.unwrap(), 2);
+        std::fs::write(&record.source_path, b"changed during page verification").unwrap();
+        check_source(record, fingerprint.as_deref());
+        assert_eq!(record.reason.as_deref(), Some("source_changed"));
+        assert_eq!(
+            snapshot.revision, 1,
+            "page revision remains its materialized snapshot"
+        );
+        eprintln!(
+            "page-source concurrency regression elapsed: {:?}",
+            started.elapsed()
+        );
+    }
 }

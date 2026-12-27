@@ -151,9 +151,14 @@ fn validate(
 }
 type SchemaObject = (String, String, String, Option<String>);
 fn schema(c: &Connection) -> Result<Vec<SchemaObject>, ProtocolError> {
-    c.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name")
-        .map_err(invalid_schema)?.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
-        .map_err(invalid_schema)?.collect::<Result<Vec<_>,_>>().map_err(invalid_schema)
+    // Compare every object, including the migration's known internal indexes.
+    // Pattern-based exclusion can accidentally hide legal user object names.
+    c.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name")
+        .map_err(invalid_schema)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(invalid_schema)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid_schema)
 }
 pub(crate) fn open(
     location: &ProjectLocation,

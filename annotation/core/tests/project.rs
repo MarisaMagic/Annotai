@@ -470,6 +470,63 @@ fn schema_tampering_cannot_run_triggers_or_remove_constraints_on_index() {
     assert_eq!(std::fs::read(&db).unwrap(), original);
 }
 #[test]
+fn sqlite_lookalike_objects_cannot_bypass_schema_guard_or_delete_old_images() {
+    assert_sqlite_lookalike_rejected("trigger");
+}
+#[test]
+fn sqlite_lookalike_table_cannot_bypass_schema_guard() {
+    assert_sqlite_lookalike_rejected("table");
+}
+fn assert_sqlite_lookalike_rejected(object: &str) {
+    let s = Sandbox::new();
+    let root = s.root();
+    png(&root.join("old.png"), 2, 3);
+    png(&root.join("new.png"), 4, 5);
+    let p = create(&root);
+    let id = p["project_id"].as_str().unwrap();
+    let old = index(&root, id, json!(["old.png"]));
+    let db = root.join(".annotai/project.sqlite3");
+    let c = Connection::open(&db).unwrap();
+    c.execute_batch(if object == "trigger" {
+        "CREATE TRIGGER sqliteXwipe AFTER INSERT ON sources BEGIN DELETE FROM images; END;"
+    } else {
+        "CREATE TABLE sqliteXextra(value); INSERT INTO sqliteXextra VALUES('keep');"
+    })
+    .unwrap();
+    drop(c);
+    let original = std::fs::read(&db).unwrap();
+    let response = call(
+        "images.index",
+        json!({"workspace_root":root,"paths":["new.png"]}),
+        Some(id),
+    );
+    let c = Connection::open(&db).unwrap();
+    let saved: Vec<String> = c
+        .prepare("SELECT image_id FROM images")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        saved,
+        vec![old["entries"][0]["image_id"].as_str().unwrap()],
+        "{object} must not remove or add indexed images"
+    );
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM sources", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    drop(c);
+    assert_eq!(
+        std::fs::read(&db).unwrap(),
+        original,
+        "{object} must be rejected before writes"
+    );
+    code(response, "invalid_project");
+}
+#[test]
 fn failed_multi_entry_sql_write_rolls_back_all_index_and_revision_updates() {
     let s = Sandbox::new();
     let root = s.root();
