@@ -47,9 +47,9 @@ pub struct ImportRequest {
 pub struct ExportRequest {
     pub workspace_root: String,
     pub management_directory: Option<String>,
-    pub path: String,
-    pub image_root: String,
-    pub source_namespace: String,
+    pub path: Option<String>,
+    pub image_root: Option<String>,
+    pub source_namespace: Option<String>,
     pub image_ids: Vec<String>,
     pub destination: String,
 }
@@ -703,7 +703,6 @@ pub fn export(
     project_id: Option<&str>,
 ) -> Result<ExportReport, ProtocolError> {
     if request.image_ids.len() > MAX_IMAGES
-        || !categories::text(&request.source_namespace)
         || request.image_ids.iter().collect::<HashSet<_>>().len() != request.image_ids.len()
     {
         return Err(invalid_payload());
@@ -713,8 +712,17 @@ pub fn export(
     store::require_id(project_id)?;
     store::require_v3(&s)?;
     let root = Path::new(&s.info.workspace_root);
-    let source_path = absolute(root, &request.path)?;
-    let image_root = absolute(root, &request.image_root)?;
+    let source = match (
+        &request.path,
+        &request.image_root,
+        &request.source_namespace,
+    ) {
+        (None, None, None) => None,
+        (Some(path), Some(image_root), Some(label)) if categories::text(label) => {
+            Some((absolute(root, path)?, absolute(root, image_root)?, label))
+        }
+        _ => return Err(invalid_payload()),
+    };
     let destination = absolute(root, &request.destination)?;
     if std::fs::symlink_metadata(&destination).is_ok() {
         return Err(error(
@@ -726,155 +734,28 @@ pub fn export(
         .parent()
         .filter(|p| p.is_dir())
         .ok_or_else(invalid_payload)?;
-    let namespace = format!(
-        "coco:{}",
-        crate::images::digest(&[
-            b"coco-source-v1",
-            request.source_namespace.as_bytes(),
-            project::path_text(&source_path)?.as_bytes(),
-            project::path_text(&image_root)?.as_bytes()
-        ])
-    );
-    let mut out_images = Vec::new();
-    let mut out_annotations = Vec::new();
-    let mut out_categories = std::collections::BTreeMap::new();
-    let mut entries = Vec::new();
-    let mut checks = Vec::new();
-    for id in &request.image_ids {
-        let row:Option<(String,Option<String>,String)>=s.connection.query_row("SELECT s.source_path,s.fingerprint,i.status FROM images i JOIN sources s ON i.source_id=s.source_id WHERE i.image_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db_error)?;
-        let Some((path, token, status)) = row else {
-            return Err(error("image_not_found", "Selected image does not exist."));
-        };
-        let mut q=s.connection.prepare("SELECT semantics_json,outcome_json FROM annotation_submissions WHERE image_id=?1 AND content_version=?2 AND actor='import' ORDER BY rowid DESC").map_err(db_error)?;
-        let mut found = None;
-        for row in q
-            .query_map(params![id, token], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(db_error)?
-        {
-            let (sem, out) = row.map_err(db_error)?;
-            let v: Value = serde_json::from_str(&sem).map_err(|_| invalid())?;
-            if v["kind"] == "coco_import" && v["namespace"] == namespace {
-                found = Some((
-                    v,
-                    serde_json::from_str::<annotations::ApplyReport>(&out)
-                        .map_err(|_| invalid())?,
-                ));
-                break;
-            }
-        }
-        let mut entry = json!({"image_id":id,"source_path":path,"content_version":token,"status":"unprocessed","reason":null});
-        if let Some((v, outcome)) = found {
-            entry["external_id"] = v["image"]["id"].clone();
-            entry["source_digest"] = v["source_digest"].clone();
-            entry["unsupported"] = v["unsupported"].clone();
-            if !outcome.issues.is_empty() {
-                entry["status"] = json!("failed");
-                entry["reason"] = json!("import_conflicts");
-            } else if status != "ready" {
-                entry["status"] = json!("failed");
-                entry["reason"] = json!("image_unavailable");
-            } else {
-                let mut objects = Vec::new();
-                let mut q = s
-                    .connection
-                    .prepare(&format!(
-                        "{} WHERE o.image_id=?1 AND o.content_version=?2 ORDER BY o.object_id",
-                        annotations::OBJECT_SELECT
-                    ))
-                    .map_err(db_error)?;
-                for o in q
-                    .query_map(params![id, token], annotations::object_row)
-                    .map_err(db_error)?
-                {
-                    objects.push(o.map_err(db_error)?)
-                }
-                let bindings: Vec<CategoryBinding> =
-                    serde_json::from_value(v["category_bindings"].clone())
-                        .map_err(|_| invalid())?;
-                let cat_map: HashMap<_, _> = bindings
-                    .iter()
-                    .map(|b| (&b.category_id, b.external_id))
-                    .collect();
-                // Do not omit unrelated objects and accidentally publish a negative/partial label.
-                let mut unmapped = false;
-                for o in &objects {
-                    unmapped |= o
-                        .origin
-                        .external
-                        .as_ref()
-                        .is_none_or(|e| e.namespace != namespace)
-                        || !cat_map.contains_key(&o.category_id)
-                        || !ImportIntent::trusted(&s.connection, o)?;
-                }
-                if unmapped {
-                    entry["status"] = json!("failed");
-                    entry["reason"] = json!("unmapped_object");
-                } else {
-                    let index = out_images.len();
-                    out_images.push(json!({"id":v["image"]["id"],"file_name":path,"width":v["image"]["width"],"height":v["image"]["height"]}));
-                    for b in &bindings {
-                        let name: String = s
-                            .connection
-                            .query_row(
-                                "SELECT name FROM categories WHERE category_id=?1",
-                                [&b.category_id],
-                                |r| r.get(0),
-                            )
-                            .map_err(db_error)?;
-                        if let Some(old) = out_categories.insert(b.external_id, name.clone()) {
-                            if old != name {
-                                return Err(error(
-                                    "category_conflict",
-                                    "External category mapping is inconsistent.",
-                                ));
-                            }
-                        }
-                    }
-                    let empty = objects.is_empty();
-                    let start = out_annotations.len();
-                    objects.sort_by_key(|o| {
-                        o.origin
-                            .external
-                            .as_ref()
-                            .unwrap()
-                            .id
-                            .parse::<u64>()
-                            .unwrap_or(MAX_ID)
-                    });
-                    for o in objects {
-                        let external = o.origin.external.unwrap();
-                        let external_id = external.id.parse::<u64>().map_err(|_| invalid())?;
-                        out_annotations.push(json!({"id":external_id,"image_id":v["image"]["id"],"category_id":cat_map[&o.category_id],"bbox":o.bbox,"area":o.bbox.2*o.bbox.3,"iscrowd":0}));
-                    }
-                    entry["status"] = json!(if empty {
-                        "processed_empty"
-                    } else {
-                        "processed"
-                    });
-                    checks.push((
-                        entries.len(),
-                        index,
-                        start,
-                        out_annotations.len(),
-                        path.clone(),
-                        token.clone(),
-                    ));
-                }
-            }
-        }
-        // Every selected image, even unprocessed, must respect decode/orientation readiness.
-        if entry["status"] == "unprocessed" {
-            if status != "ready" {
-                entry["status"] = json!("failed");
-                entry["reason"] = json!("image_unavailable");
-            } else {
-                checks.push((entries.len(), usize::MAX, 0, 0, path.clone(), token.clone()));
-            }
-        }
-        entries.push(entry);
-    }
+    let namespace = source
+        .as_ref()
+        .map(|(source_path, image_root, label)| {
+            Ok(format!(
+                "coco:{}",
+                crate::images::digest(&[
+                    b"coco-source-v1",
+                    label.as_bytes(),
+                    project::path_text(source_path)?.as_bytes(),
+                    project::path_text(image_root)?.as_bytes()
+                ])
+            ))
+        })
+        .transpose()?;
+    let super::coco_export::Snapshot {
+        mut images,
+        mut annotations,
+        categories,
+        mut entries,
+        checks,
+        mappings,
+    } = super::coco_export::materialize(&s, &request.image_ids, namespace.as_deref())?;
     let revision = s.info.revision;
     let project_id = s.info.project_id.clone();
     let stage_id = store::new_id(&s.connection)?;
@@ -897,16 +778,17 @@ pub fn export(
         if let Some(reason) = reason {
             entries[entry]["status"] = json!("failed");
             entries[entry]["reason"] = json!(reason);
+            entries[entry]["included"] = json!(false);
             bad_images.insert(index);
             bad_annotations.extend(start..end);
         }
     }
-    out_images = out_images
+    images = images
         .into_iter()
         .enumerate()
         .filter_map(|(i, v)| (!bad_images.contains(&i)).then_some(v))
         .collect();
-    out_annotations = out_annotations
+    annotations = annotations
         .into_iter()
         .enumerate()
         .filter_map(|(i, v)| (!bad_annotations.contains(&i)).then_some(v))
@@ -921,18 +803,14 @@ pub fn export(
         revision,
         destination: project::path_text(&destination)?,
         selected: entries.len(),
-        exported: out_images.len(),
+        exported: images.len(),
         failed,
         unprocessed,
-        annotations: out_annotations.len(),
+        annotations: annotations.len(),
         quality_verified: false,
     };
-    let categories: Vec<_> = out_categories
-        .into_iter()
-        .map(|(id, name)| json!({"id":id,"name":name}))
-        .collect();
-    let data = json!({"images":out_images,"categories":categories,"annotations":out_annotations});
-    let manifest = json!({"format":"annotai-coco-detection-v1","project_id":project_id,"revision":revision,"source_namespace":request.source_namespace,"source_path":project::path_text(&source_path)?,"image_root":project::path_text(&image_root)?,"selected":entries.len(),"exported":report.exported,"failed":failed,"unprocessed":unprocessed,"processed_empty":entries.iter().filter(|e|e["status"]=="processed_empty").count(),"quality_verified":false,"image_layout":"absolute canonical source paths; no images copied; original files remain external and may change","images":entries,"unsupported_semantics":["segmentation","keypoints","crowd","ignore"]});
+    let data = json!({"images":images,"categories":categories,"annotations":annotations});
+    let manifest = json!({"format":"annotai-coco-detection-v1","project_id":project_id,"revision":revision,"source_namespace":request.source_namespace,"source_path":source.as_ref().map(|(p,_,_)|project::path_text(p)).transpose()?,"image_root":source.as_ref().map(|(_,p,_)|project::path_text(p)).transpose()?,"id_mappings":mappings,"mapping_stability":"deterministic for identical selection, snapshot and source mode; not persisted across changed selections","selected":entries.len(),"exported":report.exported,"failed":failed,"unprocessed":unprocessed,"processed_empty":entries.iter().filter(|e|e["status"]=="processed_empty").count(),"quality_verified":false,"image_layout":"absolute canonical source paths; no images copied; original files remain external and may change","images":entries,"unsupported_semantics":["segmentation","keypoints","crowd","ignore"]});
     let stage = parent.join(format!(".annotai-coco-{stage_id}.partial"));
     std::fs::create_dir(&stage).map_err(|_| output_error())?;
     for (name, value) in [("annotations.json", data), ("manifest.json", manifest)] {

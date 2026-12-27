@@ -10,6 +10,16 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::new_via(false)
+    }
+    fn new_via(executable: bool) -> Self {
+        let invoke = |op: &str, payload: Value, id: Option<&str>, actor: Actor| {
+            if executable {
+                executable_call(op, payload, id, actor)
+            } else {
+                call(op, payload, id, actor)
+            }
+        };
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "annotai-coco-{}-{}-{}",
@@ -27,20 +37,20 @@ impl Fixture {
                 .save(root.join(name))
                 .unwrap();
         }
-        let p = ok(call(
+        let p = ok(invoke(
             "project.create",
             json!({"workspace_root":root}),
             None,
             Actor::Agent,
         ));
         let id = p["project_id"].as_str().unwrap().to_owned();
-        let indexed = ok(call(
+        let indexed = ok(invoke(
             "images.index",
             json!({"workspace_root":root,"paths":["甲/same.png","乙/same.png","empty.png","unprocessed.png"]}),
             Some(&id),
             Actor::Agent,
         ));
-        let c = ok(call(
+        let c = ok(invoke(
             "categories.apply",
             json!({"workspace_root":root,"operations":[{"op":"create","name":"person"}]}),
             Some(&id),
@@ -98,6 +108,31 @@ fn call(op: &str, payload: Value, id: Option<&str>, actor: Actor) -> Value {
         execute_with_actor(req, actor)
     })
     .unwrap()
+}
+fn executable_call(op: &str, payload: Value, id: Option<&str>, actor: Actor) -> Value {
+    use std::io::Write;
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_annotai-core"));
+    if actor == Actor::Human {
+        command.args(["--actor", "human"]);
+    } else {
+        assert_eq!(actor, Actor::Agent);
+    }
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let req = json!({"version":1,"request_id":"native-child","operation":op,"project_id":id,"payload":payload});
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&req).unwrap())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.success(), v["ok"] == true, "{v}");
+    v
 }
 fn ok(v: Value) -> Value {
     assert_eq!(v["ok"], true, "{v}");
@@ -607,7 +642,7 @@ fn coco_export_observes_one_revision_under_concurrent_writer() {
 }
 
 #[test]
-fn coco_duplicate_known_json_fields_and_unmapped_objects_cannot_be_silently_exported() {
+fn coco_duplicate_known_json_fields_and_native_additions_export_completely() {
     let f = Fixture::new();
     let rev = f.revision();
     let file = serde_json::to_string(&f.data())
@@ -619,10 +654,216 @@ fn coco_duplicate_known_json_fields_and_unmapped_objects_cannot_be_silently_expo
     ok(f.import(&f.data(), "one"));
     ok(f.op("annotations.apply",json!({"submission_id":"native","image_id":f.images[2]["image_id"],"content_version":f.images[2]["content_version"],"operations":[{"op":"create","category_id":f.category,"bbox":[7,15,1,1]}]}),Actor::Agent));
     let r = ok(f.export("unmapped"));
-    assert_eq!(r["failed"], 1);
-    assert_eq!(r["exported"], 2);
+    assert_eq!(r["failed"], 0);
+    assert_eq!(r["exported"], 3);
+    assert_eq!(r["annotations"], 4);
     let m: Value =
         serde_json::from_slice(&std::fs::read(f.root.join("unmapped/manifest.json")).unwrap())
             .unwrap();
-    assert_eq!(m["images"][2]["reason"], "unmapped_object");
+    assert_eq!(m["images"][2]["status"], "processed");
+}
+
+fn native_export(f: &Fixture, destination: &str) -> Value {
+    f.op("coco.export",json!({"destination":destination,"image_ids":f.images.iter().map(|i|i["image_id"].clone()).collect::<Vec<_>>()}),Actor::Agent)
+}
+fn output(f: &Fixture, destination: &str, file: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(f.root.join(destination).join(file)).unwrap()).unwrap()
+}
+
+#[test]
+fn coco_fix1_fresh_agent_native_boxes_empty_work_and_untouched_export_without_import() {
+    let f = Fixture::new();
+    let a=ok(f.op("annotations.apply",json!({"submission_id":"new-detection","image_id":f.images[0]["image_id"],"content_version":f.images[0]["content_version"],"operations":[{"op":"create","category_id":f.category,"bbox":[0.125,1.75,2.5,3.25]}]}),Actor::Agent));
+    ok(f.op("annotations.apply",json!({"submission_id":"known-empty","image_id":f.images[2]["image_id"],"content_version":f.images[2]["content_version"],"operations":[]}),Actor::Agent));
+    let r = ok(native_export(&f, "native"));
+    assert_eq!(r["exported"], 2);
+    assert_eq!(r["unprocessed"], 2);
+    assert_eq!(r["annotations"], 1);
+    assert_eq!(r["failed"], 0);
+    let m = output(&f, "native", "manifest.json");
+    assert_eq!(m["images"][2]["status"], "processed_empty");
+    assert_eq!(m["images"][3]["status"], "unprocessed");
+    assert_eq!(m["images"][0]["work_evidence"][0]["actor"], "agent");
+    let d = output(&f, "native", "annotations.json");
+    let first_id = if f.images[0]["image_id"].as_str() < f.images[2]["image_id"].as_str() {
+        1
+    } else {
+        2
+    };
+    let empty_id = 3 - first_id;
+    verify(
+        &f,
+        "native",
+        json!({"revision":a["revision"],"selected":4,"failed":0,"unprocessed":2,"images":[{"id":first_id,"width":10,"height":20,"suffix":"/甲/same.png"},{"id":empty_id,"width":10,"height":20,"suffix":"/empty.png"}],"categories":[{"id":1,"name":"person"}],"annotations":[{"id":1,"image_id":first_id,"category_id":1,"bbox":[0.125,1.75,2.5,3.25]}],"statuses":{"processed":1,"processed_empty":1,"unprocessed":2,"failed":0}}),
+    );
+    ok(native_export(&f, "native-again"));
+    assert_eq!(d, output(&f, "native-again", "annotations.json"));
+    assert_eq!(
+        m["id_mappings"],
+        output(&f, "native-again", "manifest.json")["id_mappings"]
+    );
+    ok(f.op("coco.export",json!({"destination":"native-reordered","image_ids":f.images.iter().rev().map(|i|i["image_id"].clone()).collect::<Vec<_>>()}),Actor::Agent));
+    assert_eq!(
+        m["id_mappings"],
+        output(&f, "native-reordered", "manifest.json")["id_mappings"]
+    );
+    assert_eq!(
+        f.objects(0)["objects"][0]["origin"]["external"],
+        Value::Null
+    );
+    assert_eq!(f.objects(0)["objects"][0]["protected"], false);
+}
+
+#[test]
+fn coco_fix1_imported_then_manual_extra_box_new_class_and_deleted_unused_category() {
+    let f = Fixture::new();
+    let extra = ok(f.op(
+        "categories.apply",
+        json!({"operations":[{"op":"create","name":"bicycle"},{"op":"create","name":"unused"}]}),
+        Actor::Human,
+    ));
+    let bicycle = extra["changed"][0]["category_id"].clone();
+    let unused = extra["changed"][1]["category_id"].clone();
+    let mut data = f.data();
+    data["categories"] = json!([{"id":42,"name":"person"},{"id":1,"name":"unused"}]);
+    std::fs::write(
+        f.root.join("labels.json"),
+        serde_json::to_vec(&data).unwrap(),
+    )
+    .unwrap();
+    ok(f.op("coco.import",json!({"path":"labels.json","image_root":f.root,"source_namespace":"survey","submission_id":"import","images":[{"external_id":17,"image_id":f.images[0]["image_id"],"content_version":f.images[0]["content_version"]},{"external_id":99,"image_id":f.images[1]["image_id"],"content_version":f.images[1]["content_version"]},{"external_id":103,"image_id":f.images[2]["image_id"],"content_version":f.images[2]["content_version"]}],"categories":[{"external_id":42,"category_id":f.category},{"external_id":1,"category_id":unused}]}),Actor::Agent));
+    ok(f.op(
+        "categories.apply",
+        json!({"operations":[{"op":"delete","category_id":unused,"expected_version":1}]}),
+        Actor::Human,
+    ));
+    let r = ok(f.export("deleted-unused"));
+    assert_eq!(r["exported"], 3);
+    assert_eq!(
+        output(&f, "deleted-unused", "annotations.json")["categories"],
+        json!([{"id":42,"name":"person"}])
+    );
+    let edit=ok(f.op("annotations.apply",json!({"submission_id":"manual-extra","image_id":f.images[0]["image_id"],"content_version":f.images[0]["content_version"],"operations":[{"op":"create","category_id":bicycle,"bbox":[6.25,10.5,2.125,3.75]}]}),Actor::Human));
+    let r = ok(f.export("mixed"));
+    assert_eq!(r["exported"], 3);
+    assert_eq!(r["annotations"], 4);
+    assert_eq!(r["failed"], 0);
+    // ID 1 remains reserved by the historical source category, so native bicycle gets 2.
+    verify(
+        &f,
+        "mixed",
+        json!({"revision":edit["revision"],"selected":4,"failed":0,"unprocessed":1,"images":[{"id":17,"width":10,"height":20,"suffix":"/甲/same.png"},{"id":99,"width":10,"height":20,"suffix":"/乙/same.png"},{"id":103,"width":10,"height":20,"suffix":"/empty.png"}],"categories":[{"id":2,"name":"bicycle"},{"id":42,"name":"person"}],"annotations":[{"id":501,"image_id":17,"category_id":42,"bbox":[0.125,1.75,2.5,3.25]},{"id":509,"image_id":17,"category_id":42,"bbox":[1.0,2.0,3.0,4.0]},{"id":800,"image_id":99,"category_id":42,"bbox":[0.0009222025521668617,0.019131928830934657,0.01,0.01]},{"id":1,"image_id":17,"category_id":2,"bbox":[6.25,10.5,2.125,3.75]}],"statuses":{"processed":2,"processed_empty":1,"unprocessed":1,"failed":0}}),
+    );
+    let before = output(&f, "mixed", "annotations.json");
+    ok(f.export("mixed-repeat"));
+    assert_eq!(before, output(&f, "mixed-repeat", "annotations.json"));
+}
+
+#[test]
+fn coco_fix1_native_human_executable_full_workflow() {
+    for actor in [Actor::Agent, Actor::Human] {
+        // Every project creation, image index, class creation, box submission and
+        // export is a real executable call, with no reference labels/import.
+        let f = Fixture::new_via(true);
+        let p = ok(executable_call(
+            "annotations.apply",
+            json!({"workspace_root":f.root,"submission_id":"native-child","image_id":f.images[0]["image_id"],"content_version":f.images[0]["content_version"],"operations":[{"op":"create","category_id":f.category,"bbox":[0.25,2.5,3.75,4.125]}]}),
+            Some(&f.id),
+            actor,
+        ));
+        assert_eq!(p["status"], "changed");
+        let r = ok(executable_call(
+            "coco.export",
+            json!({"workspace_root":f.root,"image_ids":[f.images[0]["image_id"]],"destination":"executable-native"}),
+            Some(&f.id),
+            Actor::Agent,
+        ));
+        assert_eq!(r["exported"], 1);
+        assert_eq!(r["annotations"], 1);
+        verify(
+            &f,
+            "executable-native",
+            json!({"revision":p["revision"],"selected":1,"failed":0,"unprocessed":0,"images":[{"id":1,"width":10,"height":20,"suffix":"/甲/same.png"}],"categories":[{"id":1,"name":"person"}],"annotations":[{"id":1,"image_id":1,"category_id":1,"bbox":[0.25,2.5,3.75,4.125]}],"statuses":{"processed":1}}),
+        );
+        assert_eq!(
+            f.objects(0)["objects"][0]["protected"],
+            actor == Actor::Human
+        );
+    }
+}
+
+#[test]
+fn coco_fix1_source_ids_survive_omitted_labels_and_native_allocation_avoids_collisions() {
+    let f = Fixture::new();
+    let mut d = f.data();
+    d["annotations"][0]["id"] = json!(1);
+    ok(f.import(&d, "first"));
+    let imported = f.objects(0)["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["origin"]["external"]["id"] == "1")
+        .unwrap()["object_id"]
+        .clone();
+    let new=ok(f.op("annotations.apply",json!({"submission_id":"extra","image_id":f.images[0]["image_id"],"content_version":f.images[0]["content_version"],"operations":[{"op":"create","category_id":f.category,"bbox":[7,15,1,1]}]}),Actor::Human));
+    let native = new["changed"][0]["object_id"].as_str().unwrap();
+    d["annotations"] = json!([]);
+    ok(f.import(&d, "omitted"));
+    ok(f.export("reserved"));
+    let m = output(&f, "reserved", "manifest.json");
+    assert_eq!(m["id_mappings"]["objects"][imported.as_str().unwrap()], 1);
+    assert_eq!(m["id_mappings"]["objects"][native], 2);
+    let d = output(&f, "reserved", "annotations.json");
+    assert_eq!(d["annotations"].as_array().unwrap().len(), 4);
+    assert_eq!(d["annotations"][0]["bbox"], json!([0.125, 1.75, 2.5, 3.25]));
+}
+
+#[test]
+fn coco_fix1_failed_work_visible_without_empty_inference_and_live_objects_still_export() {
+    let f = Fixture::new();
+    let r=ok(f.op("annotations.apply",json!({"submission_id":"invalid","image_id":f.images[1]["image_id"],"content_version":f.images[1]["content_version"],"operations":[{"op":"create","category_id":f.category,"bbox":[0,0,-1,1]}]}),Actor::Agent));
+    assert_eq!(r["status"], "rejected");
+    let r=ok(f.op("annotations.apply",json!({"submission_id":"human","image_id":f.images[0]["image_id"],"content_version":f.images[0]["content_version"],"operations":[{"op":"create","category_id":f.category,"bbox":[1,2,3,4]}]}),Actor::Human));
+    let id = r["changed"][0]["object_id"].clone();
+    let r=ok(f.op("annotations.apply",json!({"submission_id":"conflict","image_id":f.images[0]["image_id"],"content_version":f.images[0]["content_version"],"operations":[{"op":"update","object_id":id,"expected_version":1,"category_id":f.category,"bbox":[2,3,3,4]}]}),Actor::Agent));
+    assert_eq!(r["status"], "conflict");
+    let r = ok(native_export(&f, "work"));
+    assert_eq!(r["failed"], 2);
+    assert_eq!(r["exported"], 1);
+    assert_eq!(r["annotations"], 1);
+    assert_eq!(r["unprocessed"], 2);
+    let m = output(&f, "work", "manifest.json");
+    assert_eq!(m["images"][0]["status"], "failed");
+    assert_eq!(
+        m["images"][0]["work_evidence"][0]["issues"][0]["code"],
+        "protected_object"
+    );
+    assert_eq!(m["images"][1]["work_evidence"][0]["status"], "rejected");
+    assert_eq!(m["quality_verified"], false);
+    assert_eq!(
+        output(&f, "work", "annotations.json")["annotations"][0]["bbox"],
+        json!([1.0, 2.0, 3.0, 4.0])
+    );
+    code(
+        f.op(
+            "coco.export",
+            json!({"destination":"incomplete","image_ids":[],"source_namespace":"survey"}),
+            Actor::Agent,
+        ),
+        "invalid_payload",
+    );
+}
+
+#[test]
+fn coco_fix1_latest_failed_attempt_cannot_publish_previous_empty_as_complete() {
+    let f = Fixture::new();
+    ok(f.op("annotations.apply",json!({"submission_id":"empty","image_id":f.images[0]["image_id"],"content_version":f.images[0]["content_version"],"operations":[]}),Actor::Human));
+    ok(f.op("annotations.apply",json!({"submission_id":"bad","image_id":f.images[0]["image_id"],"content_version":f.images[0]["content_version"],"operations":[{"op":"create","category_id":f.category,"bbox":[0,0,-1,1]}]}),Actor::Agent));
+    let r = ok(native_export(&f, "no-false-negative"));
+    assert_eq!(r["exported"], 0);
+    assert_eq!(r["failed"], 1);
+    assert_eq!(r["unprocessed"], 3);
+    let m = output(&f, "no-false-negative", "manifest.json");
+    assert_eq!(m["images"][0]["included"], false);
+    assert_eq!(m["images"][0]["work_evidence"].as_array().unwrap().len(), 2);
 }

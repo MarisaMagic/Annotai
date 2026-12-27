@@ -16,11 +16,24 @@ equal(manifest.exported, expected.images.length, "coverage");
 equal(manifest.failed, expected.failed, "failure count");
 equal(manifest.unprocessed, expected.unprocessed, "unprocessed count");
 equal(manifest.quality_verified, false, "conversion is not quality verification");
+equal(manifest.images.filter(i => i.included).length, actual.images.length, "included coverage");
 equal(actual.images.length, expected.images.length, "image count");
 equal(actual.annotations.length, expected.annotations.length, "annotation count");
 equal(actual.categories, expected.categories, "category IDs and names");
 check(new Set(actual.images.map(i => i.id)).size === actual.images.length, "duplicate image IDs");
 check(new Set(actual.annotations.map(a => a.id)).size === actual.annotations.length, "duplicate annotation IDs");
+check(new Set(actual.categories.map(c => c.id)).size === actual.categories.length, "duplicate category IDs");
+for (const [kind, records] of [["images", actual.images], ["objects", actual.annotations], ["categories", actual.categories]]) {
+  const mapping = manifest.id_mappings[kind];
+  const values = Object.values(mapping);
+  check(values.every(id => Number.isSafeInteger(id) && id >= 0), `invalid ${kind} mapping ID`);
+  check(new Set(values).size === values.length, `duplicate ${kind} mapping ID`);
+  for (const record of records) check(values.includes(record.id), `missing ${kind} core mapping`);
+}
+for (const annotation of actual.annotations) {
+  check(actual.images.some(i => i.id === annotation.image_id), "unknown image reference");
+  check(actual.categories.some(c => c.id === annotation.category_id), "unknown category reference");
+}
 for (const image of expected.images) {
   const found = actual.images.find(i => i.id === image.id);
   check(found, `missing image ${image.id}`);
