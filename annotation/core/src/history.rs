@@ -47,6 +47,7 @@ pub struct ConflictPage {
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct HistoryRecord {
+    pub committed_at_utc: Option<String>,
     pub revision: u64,
     pub ordinal: u32,
     pub image_id: String,
@@ -120,14 +121,15 @@ pub(crate) fn save<T: Serialize>(
 ) -> Result<(), ProtocolError> {
     let c = &store.connection;
     c.execute(
-        "INSERT INTO annotation_submissions VALUES(?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO annotation_submissions VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![
             id,
             image,
             token,
             actor.label(),
             semantics,
-            serde_json::to_string(report).map_err(|_| invalid_payload())?
+            serde_json::to_string(report).map_err(|_| invalid_payload())?,
+            report.committed_at_utc
         ],
     )
     .map_err(db_error)?;
@@ -149,6 +151,15 @@ pub(crate) fn save<T: Serialize>(
         .map_err(db_error)?;
     }
     for (ordinal, _) in report.changed.iter().enumerate() {
+        c.execute(
+            "UPDATE annotation_history SET committed_at_utc=?1 WHERE revision=?2 AND ordinal=?3",
+            params![
+                report.committed_at_utc,
+                report.revision as i64,
+                ordinal as i64
+            ],
+        )
+        .map_err(db_error)?;
         c.execute(
             "INSERT INTO annotation_history_links VALUES(?1,?2,?3,?4,?5)",
             params![
@@ -292,7 +303,12 @@ pub fn list(request: QueryRequest, project_id: Option<&str>) -> Result<HistoryPa
         Some(v) => serde_json::from_str(v.strip_prefix(&prefix).ok_or_else(invalid_payload)?)
             .map_err(|_| invalid_payload())?,
     };
-    let mut q=s.connection.prepare("SELECT h.revision,h.ordinal,h.image_id,h.object_id,h.actor,h.before_json,h.after_json,l.submission_id,l.undo_revision,l.undo_ordinal FROM annotation_history h LEFT JOIN annotation_history_links l USING(revision,ordinal) WHERE h.image_id=?1 AND (h.revision>?2 OR (h.revision=?2 AND h.ordinal>?3)) ORDER BY h.revision,h.ordinal LIMIT ?4").map_err(db_error)?;
+    let time = if s.info.schema_version >= 4 {
+        "h.committed_at_utc"
+    } else {
+        "NULL"
+    };
+    let mut q=s.connection.prepare(&format!("SELECT h.revision,h.ordinal,h.image_id,h.object_id,h.actor,h.before_json,h.after_json,l.submission_id,l.undo_revision,l.undo_ordinal,{time} FROM annotation_history h LEFT JOIN annotation_history_links l USING(revision,ordinal) WHERE h.image_id=?1 AND (h.revision>?2 OR (h.revision=?2 AND h.ordinal>?3)) ORDER BY h.revision,h.ordinal LIMIT ?4")).map_err(db_error)?;
     let mut history = q
         .query_map(
             params![request.image_id, rev, ord, (limit + 1) as i64],
@@ -311,6 +327,7 @@ pub fn list(request: QueryRequest, project_id: Option<&str>) -> Result<HistoryPa
                     .transpose()
                 };
                 Ok(HistoryRecord {
+                    committed_at_utc: r.get(10)?,
                     revision: r.get::<_, i64>(0)? as u64,
                     ordinal: r.get::<_, u32>(1)?,
                     image_id: r.get(2)?,
@@ -362,6 +379,7 @@ pub fn undo(
     )?;
     store::require_v3(&s)?;
     let semantics=serde_json::to_string(&serde_json::json!({"kind":"undo","project_id":s.info.project_id,"actor":actor.label(),"image_id":request.image_id,"content_version":request.content_version,"revision":request.revision,"ordinal":request.ordinal})).map_err(|_|invalid_payload())?;
+    store::require_v4(&s)?;
     if let Some(r) = replay(&s, &request.submission_id, &semantics)? {
         return Ok(r);
     }
@@ -472,6 +490,7 @@ pub fn undo(
         (s.info.revision, Vec::new())
     };
     let report = ApplyReport {
+        committed_at_utc: Some(store::commit_time(&s.connection)?),
         project_id: s.info.project_id.clone(),
         revision,
         current_revision: revision,

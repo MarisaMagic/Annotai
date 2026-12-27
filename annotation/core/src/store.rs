@@ -12,17 +12,25 @@ pub(crate) struct Store {
 }
 
 pub(crate) fn db_error(e: rusqlite::Error) -> ProtocolError {
+    if matches!(&e, rusqlite::Error::SqliteFailure(code, _) if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
+    {
+        return recovery_required();
+    }
     match e.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => error(
             "storage_busy",
             "Project storage is busy; retry the operation.",
         ),
+        Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::PermissionDenied | rusqlite::ErrorCode::CannotOpen) => error("storage_permission", "Project storage cannot be opened with the required permissions; check database and management directory access."),
         _ => error("storage_error", "Unable to access project storage."),
     }
 }
 fn invalid_schema(e: rusqlite::Error) -> ProtocolError {
     let mapped = db_error(e);
-    if mapped.code == "storage_busy" {
+    if mapped.code == "storage_busy"
+        || mapped.code == "recovery_required"
+        || matches!(mapped.code.as_str(), "storage_permission")
+    {
         mapped
     } else {
         error(
@@ -30,6 +38,9 @@ fn invalid_schema(e: rusqlite::Error) -> ProtocolError {
             "Project storage is malformed or not an Annotai project.",
         )
     }
+}
+fn recovery_required() -> ProtocolError {
+    error("recovery_required", "Project has an interrupted transaction. Allow write access to the database and management directory, then reopen; keep its journal beside the database.")
 }
 fn connect(path: &Path, write: bool) -> Result<Connection, ProtocolError> {
     let flags = if write {
@@ -50,6 +61,7 @@ fn validate(
     root: &Path,
     management: &Path,
     expected_id: Option<&str>,
+    integrity: bool,
 ) -> Result<ProjectInfo, ProtocolError> {
     let version: i64 = c
         .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -69,14 +81,16 @@ fn validate(
             "Project storage is malformed or not an Annotai project.",
         ));
     }
-    let check: String = c
-        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
-        .map_err(invalid_schema)?;
-    if check != "ok" {
-        return Err(error(
-            "invalid_project",
-            "Project storage failed integrity validation.",
-        ));
+    if integrity {
+        let check: String = c
+            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+            .map_err(invalid_schema)?;
+        if check != "ok" {
+            return Err(error(
+                "invalid_project",
+                "Project storage failed integrity validation.",
+            ));
+        }
     }
     // Compare against the actual migration's schema, not only column names:
     // reject added triggers/views and missing/replaced constraints before writes.
@@ -100,24 +114,31 @@ fn validate(
             .execute_batch(include_str!("../migrations/003_protection.sql"))
             .map_err(db_error)?;
     }
+    if version >= 4 {
+        template
+            .execute_batch(include_str!("../migrations/004_commit_time.sql"))
+            .map_err(db_error)?;
+    }
     if schema(c)? != schema(&template)? {
         return Err(error(
             "invalid_project",
             "Project schema does not match the supported format.",
         ));
     }
-    let broken: bool = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(invalid_schema)?;
-    if broken {
-        return Err(error(
-            "invalid_project",
-            "Project references failed integrity validation.",
-        ));
+    if integrity {
+        let broken: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(invalid_schema)?;
+        if broken {
+            return Err(error(
+                "invalid_project",
+                "Project references failed integrity validation.",
+            ));
+        }
     }
     // Validate all columns before any writable access. No migration of unknown files.
     c.prepare("SELECT source_id,project_id,source_path,fingerprint FROM sources")
@@ -189,14 +210,104 @@ pub(crate) fn open(
             "Project storage must be a regular database file.",
         ));
     }
-    let connection = connect(&db, write)?;
+    // Always probe read-only FIRST: opening unknown hot files writable would
+    // let SQLite mutate them before our exact-format guard can run.
+    let probe = connect(&db, false)?;
+    probe.execute_batch("BEGIN").map_err(invalid_schema)?;
+    match validate(&probe, &root, &management, expected_id, !write) {
+        Ok(info) if !write => {
+            return Ok(Store {
+                connection: probe,
+                info,
+            })
+        }
+        Ok(_) => {}
+        Err(e) if e.code == "recovery_required" => {
+            drop(probe);
+            recovery_preflight(&db, &root, &management, expected_id)?;
+            let recovered = connect(&db, true).map_err(|e| {
+                if e.code == "storage_busy" {
+                    e
+                } else {
+                    recovery_required()
+                }
+            })?;
+            recovered
+                .execute_batch(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })
+                .map_err(|e| {
+                    let mapped = db_error(e);
+                    if mapped.code == "storage_busy" {
+                        mapped
+                    } else {
+                        recovery_required()
+                    }
+                })?;
+            let info = validate(&recovered, &root, &management, expected_id, true)?;
+            return Ok(Store {
+                connection: recovered,
+                info,
+            });
+        }
+        Err(e) => return Err(e),
+    }
+    drop(probe);
+    let connection = connect(&db, true)?;
     // Hold a single schema/data snapshot through validation and the caller's
     // query/write work. Writers take their reserved lock before validation.
     connection
         .execute_batch(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })
         .map_err(invalid_schema)?;
-    let info = validate(&connection, &root, &management, expected_id)?;
+    let info = validate(&connection, &root, &management, expected_id, true)?;
     Ok(Store { connection, info })
+}
+fn recovery_preflight(
+    db: &Path,
+    root: &Path,
+    management: &Path,
+    expected_id: Option<&str>,
+) -> Result<(), ProtocolError> {
+    // This connection is ONLY a non-recovering format/identity probe, never a
+    // data snapshot. Spill may leave data inconsistent; verify integrity AFTER
+    // SQLite's own rollback. Fail closed if the schema/metadata is unrecognizable.
+    let text = path_text(db)?;
+    let text = text
+        .strip_prefix(r"\\?\UNC\")
+        .map(|p| format!("//{p}"))
+        .unwrap_or_else(|| text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned());
+    let text = if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text
+    };
+    let mut escaped = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.:".contains(&byte) {
+            escaped.push(byte as char);
+        } else {
+            escaped.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    let uri = format!(
+        "file:{}{}?immutable=1&mode=ro",
+        if escaped.as_bytes().get(1) == Some(&b':') {
+            "/"
+        } else {
+            ""
+        },
+        escaped
+    );
+    let probe = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(invalid_schema)?;
+    probe
+        .execute_batch("PRAGMA trusted_schema=OFF")
+        .map_err(invalid_schema)?;
+    validate(&probe, root, management, expected_id, false)?;
+    Ok(())
 }
 pub(crate) fn create(
     location: &ProjectLocation,
@@ -250,9 +361,10 @@ pub(crate) fn create(
         .map_err(db_error)?;
     migrate_v2(&tx)?;
     migrate_v3(&tx)?;
+    migrate_v4(&tx)?;
     tx.execute("INSERT INTO project(singleton,project_id,workspace_root,revision) VALUES(1,lower(hex(randomblob(16))),?1,0)",[path_text(&root)?]).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
-    validate(&connection, &root, &management, None)
+    validate(&connection, &root, &management, None, true)
 }
 
 pub(crate) fn require_v2(store: &Store) -> Result<(), ProtocolError> {
@@ -274,6 +386,21 @@ pub(crate) fn require_v3(store: &Store) -> Result<(), ProtocolError> {
     }
     Ok(())
 }
+pub(crate) fn require_v4(store: &Store) -> Result<(), ProtocolError> {
+    if store.info.schema_version < 4 {
+        return Err(error(
+            "upgrade_required",
+            "Explicit project.upgrade is required before writing this project.",
+        ));
+    }
+    Ok(())
+}
+pub(crate) fn commit_time(c: &Connection) -> Result<String, ProtocolError> {
+    c.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+        r.get(0)
+    })
+    .map_err(db_error)
+}
 
 pub(crate) fn require_id(id: Option<&str>) -> Result<(), ProtocolError> {
     if id.is_none() {
@@ -291,15 +418,18 @@ pub(crate) fn upgrade(
 ) -> Result<ProjectInfo, ProtocolError> {
     require_id(expected_id)?;
     let store = open(location, expected_id, true)?;
-    if store.info.schema_version == 3 {
+    if store.info.schema_version == SCHEMA_VERSION {
         return Ok(store.info);
     }
     if store.info.schema_version == 1 {
         migrate_v2(&store.connection)?;
     }
-    migrate_v3(&store.connection)?;
+    if store.info.schema_version < 3 {
+        migrate_v3(&store.connection)?;
+    }
+    migrate_v4(&store.connection)?;
     let (root, management) = project::locations(location)?;
-    let info = validate(&store.connection, &root, &management, expected_id)?;
+    let info = validate(&store.connection, &root, &management, expected_id, true)?;
     store.connection.execute_batch("COMMIT").map_err(db_error)?;
     Ok(info)
 }
@@ -331,6 +461,10 @@ fn migrate_v2(c: &Connection) -> Result<(), ProtocolError> {
     c.execute_batch(include_str!("../migrations/002_annotations.sql"))
         .map_err(db_error)
 }
+fn migrate_v4(c: &Connection) -> Result<(), ProtocolError> {
+    c.execute_batch(include_str!("../migrations/004_commit_time.sql"))
+        .map_err(db_error)
+}
 
 fn migrate_v3(c: &Connection) -> Result<(), ProtocolError> {
     c.execute_batch(include_str!("../migrations/003_protection.sql"))
@@ -360,6 +494,31 @@ fn migrate_v3(c: &Connection) -> Result<(), ProtocolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v4_migration_disruption_rolls_back_all_columns_and_version() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../migrations/001_initial.sql"))
+            .unwrap();
+        c.execute_batch(include_str!("../migrations/002_annotations.sql"))
+            .unwrap();
+        c.execute_batch(include_str!("../migrations/003_protection.sql"))
+            .unwrap();
+        let before = schema(&c).unwrap();
+        c.execute_batch("BEGIN IMMEDIATE").unwrap();
+        migrate_v4(&c).unwrap();
+        assert_eq!(
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        c.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(schema(&c).unwrap(), before);
+        assert_eq!(
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+    }
     #[test]
     fn v3_migration_disk_full_preserves_v2_schema_and_history() {
         let c = Connection::open_with_flags(

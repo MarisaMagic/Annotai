@@ -226,4 +226,108 @@ test('missing and failed or evicted thumbnails never pretend to be loading',asyn
     assert.equal(gallery.thumbnailState(undefined,null,null),'Unavailable');
     assert.equal(gallery.thumbnailState({phase:'ready'},{handle:'x'},{status:'failed'}),'Error');
 });
+for(const kind of ['changed','unavailable','recovered'])test('GUI index action reconciles selected source '+kind,async()=>{
+    const {env,s,calls}=setup(),transform=s.transform;
+    if(kind==='recovered')s.image.phase='error';
+    const record={...s.image.record,content_version:kind==='unavailable'?null:'v2',status:kind==='unavailable'?'unavailable':'ready',raw_width:200,raw_height:300};
+    sourceCore(env,calls,record);const base=env.bridge.call;
+    env.bridge.call=async(op,p)=>op==='images.index'?{entries:[record],revision:2}:base(op,p);
+    await env.actions.indexBatch(['owned.png'],model.identity(s));
+    assert.equal(s.image.record.content_version,record.content_version);assert.equal(s.transform,transform);
+    assert.equal(s.image.phase,kind==='unavailable'?'error':'ready');
+    if(kind!=='unavailable'){assert.equal(s.image.preview.height,300);assert.equal(s.image.objects[0].object_id,'new-source-box');}
+    else assert.equal(s.image.objects,undefined);
+});
+test('GUI index completion cannot repaint a switched project',async()=>{
+    const {env,s,calls}=setup(),index=deferred();env.bridge.call=async(op,p)=>{calls.push({op,p});return index.promise;};
+    const task=env.actions.indexBatch(['owned.png'],model.identity(s));s.generation++;s.project={phase:'ready',key:'other',info:{project_id:'other'}};
+    const image=s.image;index.resolve({entries:[{image_id:'a',content_version:'v2'}],revision:2});await task;
+    assert.equal(s.image,image);assert.equal(calls.length,1);
+});
+test('GUI index completing behind a newer source event cannot replace its pending token',async()=>{
+    const {env,s,calls}=setup(),index=deferred();gesture(env,s,'move');
+    const v2={...s.image.record,content_version:'v2'},v3={...s.image.record,content_version:'v3'};sourceCore(env,calls,v3);
+    const base=env.bridge.call;env.bridge.call=async(op,p)=>op==='images.index'?index.promise:base(op,p);
+    const task=env.actions.indexBatch(['owned.png'],model.identity(s));await notifyIndex(env,v3,3);
+    index.resolve({entries:[v2],revision:2});await task;
+    assert.equal(s.sourceUpdate.record.content_version,'v3');await env.actions.cancel();assert.equal(s.image.record.content_version,'v3');
+});
+function gesture(env,s,phase){
+    s.tool=phase==='draw'?'draw':phase==='pan'?'pan':'select';s.interaction={phase:'idle',...(phase==='resize'?{selected:'x'}:{})};
+    env.actions.pointer('down',{x:phase==='resize'?50:20,y:phase==='resize'?50:20,button:'left'},{scale:1,x:0,y:0});
+    assert.equal(s.interaction.phase,phase);
+}
+for(const phase of ['draw','move','resize'])test('viewport zoom during '+phase+' cancels without pointerup write',async()=>{
+    const {env,s,calls}=setup();gesture(env,s,phase);
+    env.actions.editView(()=>{s.transform={mode:'free',scale:2,x:0,y:0};});
+    env.actions.pointer('move',{x:40,y:40},{scale:2,x:0,y:0});env.actions.pointer('up',{x:40,y:40},{scale:2,x:0,y:0});await flush();
+    assert.equal(s.interaction.phase,'idle');assert(!calls.some(c=>c.op==='annotations.apply'));
+});
+// Load the actual panel with only its declarative host constructors substituted;
+// invoke the real canvas wheel/button callbacks, not a replica of zoom logic.
+function renderPanel(env) {
+    const fs=require('node:fs');
+    const filename=require.resolve('../../annotation/gui/panel');
+    const exported={};
+    const ui=new Proxy({}, {get:(_,kind)=>(props,children)=>({kind,props,children})});
+    const load=name=>name==='@opencode/ui'?ui:require(require('node:path').resolve(require('node:path').dirname(filename),name));
+    new Function('require','exports',fs.readFileSync(filename,'utf8'))(load,exported);
+    env.Images.State=()=>({status:'loaded',width:100,height:100});
+    env.state.image.handle='owned';
+    return exported.render(env,null,{width:224,height:590});
+}
+function element(tree,key){if(tree&&tree.props&&tree.props.key===key)return tree;for(const child of Array.isArray(tree.children)?tree.children:[]){const found=element(child,key);if(found)return found;}}
+for(const phase of ['draw','move','resize'])test('production panel wheel callback cancels active '+phase,async()=>{
+    const {env,s,calls}=setup();gesture(env,s,phase);
+    const tree=renderPanel(env);element(tree,'annotai-box-canvas').props.onScroll({dy:-1,x:40,y:40});
+    assert.equal(s.transform.scale,1.1);assert.equal(s.interaction.phase,'idle');
+    env.actions.pointer('move',{x:70,y:70},s.transform);env.actions.pointer('up',{x:70,y:70},s.transform);await flush();
+    assert(!calls.some(c=>c.op==='annotations.apply'));
+});
+test('production viewport buttons cancel but pan gesture own effects do not',async()=>{
+    const {env,s,calls}=setup();
+    for(const key of ['annotai-fit','annotai-actual','annotai-plus','annotai-minus']){
+        s.transform={mode:'free',scale:1,x:0,y:0};gesture(env,s,'draw');element(renderPanel(env),key).props.onPress();assert.equal(s.interaction.phase,'idle');
+    }
+    s.transform={mode:'free',scale:1,x:0,y:0};gesture(env,s,'pan');env.actions.pointer('move',{x:30,y:40},s.transform);
+    assert.equal(s.interaction.phase,'pan');assert.equal(s.transform.x,10);assert.equal(s.transform.y,20);
+    env.actions.pointer('up',{x:30,y:40},s.transform);await flush();assert.equal(s.interaction.phase,'idle');assert(!calls.some(c=>c.op==='annotations.apply'));
+});
+for(const phase of ['draw','move','resize','pan'])for(const ending of ['cancel','noop-up'])test('Agent refresh deferred by '+phase+' consumed on '+ending,async()=>{
+    const {env,s,calls}=setup();gesture(env,s,phase);const transform=s.transform;
+    env.bridge.call=async(op,p)=>{calls.push({op,p});return {objects:[{object_id:'agent'}],revision:1,next_cursor:null};};
+    await env.actions.externalUpdate(model.identity(s),{status:'conflict',revision:1,submission_id:'event',issues:[{}]});
+    assert.equal(s.image.objects[0].object_id,'x');assert.equal(s.interaction.phase,phase);
+    if(ending==='cancel')await env.actions.cancel();else env.actions.pointer('up',{x:20,y:20},{scale:1,x:0,y:0});
+    await flush();assert.equal(s.image.objects[0].object_id,'agent');assert.equal(s.transform,transform);
+    assert.equal(calls.filter(c=>c.op==='annotations.list').length,1);assert.equal(s.externalUpdate.status,'conflict');
+});
+test('Agent refresh invalidated by new gesture is retained until safe idle',async()=>{
+    const {env,s,calls}=setup(),old=deferred();let reads=0;
+    env.bridge.call=async(op,p)=>{calls.push({op,p});return ++reads===1?old.promise:{objects:[{object_id:'latest'}],revision:2,next_cursor:null};};
+    const task=env.actions.externalUpdate(model.identity(s),{revision:2});await flush();gesture(env,s,'move');
+    old.resolve({objects:[{object_id:'stale'}],revision:2,next_cursor:null});await task;assert.equal(s.image.objects[0].object_id,'x');
+    await env.actions.cancel();assert.equal(s.image.objects[0].object_id,'latest');assert.equal(reads,2);
+});
+for(const phase of ['submitting','resolving'])test('Agent refresh retained through real '+phase+' completion',async()=>{
+    const {env,s,calls,failed}=setup(),wait=deferred();let reads=0;
+    env.bridge.call=async(op,p)=>{calls.push({op,p});if(op==='annotations.apply')return wait.promise;if(op==='annotations.submission')return wait.promise;if(op==='annotations.list'){reads++;return {objects:[{object_id:'latest'}],revision:2,next_cursor:null};}return {history:[],revision:2,next_cursor:null};};
+    let task;if(phase==='submitting')env.actions.submit([]);else{failed();task=env.actions.cancel();}
+    const owner=s.save;await env.actions.externalUpdate(model.identity(s),{status:'conflict',revision:2,issues:[{}]});assert.equal(s.save,owner);assert.equal(reads,0);
+    wait.resolve(phase==='submitting'?{status:'changed',revision:2,issues:[]}:{outcome:null});if(task)await task;await flush();await flush();
+    assert.equal(s.image.objects[0].object_id,'latest');assert.equal(s.pendingRefresh,null);assert.equal(s.externalUpdate.status,'conflict');
+});
+test('pending Agent event cannot follow source token or image selection',async()=>{
+    const {env,s,calls}=setup();gesture(env,s,'move');
+    await env.actions.externalUpdate(model.identity(s),{revision:2});
+    const record={...s.image.record,content_version:'v2'};sourceCore(env,calls,record);await notifyIndex(env,record);await env.actions.cancel();
+    assert.equal(s.pendingRefresh,null);assert.equal(s.image.record.content_version,'v2');assert(!calls.some(c=>c.op==='annotations.list'&&c.payload.content_version==='v'));
+    gesture(env,s,'draw');await env.actions.externalUpdate(model.identity(s),{revision:2});await env.actions.select({...record,image_id:'b'});assert.equal(s.pendingRefresh,null);
+});
+test('Agent read finishing after cancel retries once on idle rather than losing event',async()=>{
+    const {env,s}=setup(),old=deferred();let reads=0;
+    env.bridge.call=async()=>++reads===1?old.promise:{objects:[{object_id:'latest'}],revision:2,next_cursor:null};
+    const task=env.actions.externalUpdate(model.identity(s),{revision:2});await flush();gesture(env,s,'move');await env.actions.cancel();
+    old.resolve({objects:[{object_id:'stale'}],revision:2,next_cursor:null});await task;await flush();assert.equal(reads,2);assert.equal(s.image.objects[0].object_id,'latest');
+});
 (async()=>{let failed=0;for(const t of tests)try{await t.fn();console.log('PASS: '+t.name);}catch(e){failed++;console.error('FAIL: '+t.name+'\n'+e.stack);}console.log('GUI recovery: '+(tests.length-failed)+'/'+tests.length+' checks passed');if(failed)process.exitCode=1;})();

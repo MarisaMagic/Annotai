@@ -35,11 +35,20 @@ Check ($snapshots.Count -eq 3 -and $snapshots[0].status -eq 'RUNNING' -and $null
 $failed = Run 'nonzero'
 Check ($failed.status -eq 'FAIL' -and $failed.exit_code -eq 17 -and $failed.reason -eq 'nonzero_exit' -and $failed.cleanup_complete) 'nonzero child exit remains FAIL with its actual code'
 $start = Run 'start-failure' 1000 (Join-Path $owned 'missing.exe')
+Check ($start.native_error_code -eq 2 -and $start.error_operation -eq 'CreateProcessW' -and $start.exception_type -eq 'System.ComponentModel.Win32Exception') 'real missing executable retains native error code operation and exception type'
 Check ($start.status -eq 'FAIL' -and $start.reason -eq 'start_failure' -and $null -eq $start.pid -and $null -eq $start.exit_code -and $start.error -and (Test-Path (Join-Path $owned $start.stdout))) 'failed CreateProcess still has command, failure and partial log record'
 $outsiderInfo = New-AnnotaiProcessInfo -FilePath $exe -Arguments @('child',(Join-Path $owned 'outside.marker')) -WorkingDirectory $owned -Environment $environment
 $outsider = [Diagnostics.Process]::Start($outsiderInfo)
 $timedOut = @()
 try {
+$throwRecord=[ordered]@{name='callback-throw';executable=$exe;arguments=@('success',(Join-Path $owned 'callback.marker'))}
+$throwResult=Invoke-AnnotationOwnedProcess -Record $throwRecord -WorkingDirectory $owned -Environment $environment -LogDirectory $owned -TimeoutMilliseconds 1000 -CleanupMilliseconds 3000 -Persist {
+    if($throwRecord.reason -eq 'created_suspended'){throw 'owned persistence callback failed'}
+}
+Check ($throwResult.status -eq 'FAIL' -and $throwResult.pid -gt 0 -and -not $throwResult.resumed -and $throwResult.cleanup_complete -and $throwResult.active_processes_after_cleanup -eq 0) 'created callback failure never resumes and reaps retained suspended child'
+$callbackChild=Get-Process -Id $throwResult.pid -ErrorAction SilentlyContinue
+Check (-not $callbackChild -or $callbackChild.StartTime.ToUniversalTime().ToFileTimeUtc() -ne $throwResult.birth_filetime) 'actual suspended callback-failure process identity is no longer running'
+Check ((Get-Item (Join-Path $owned $throwResult.stdout)).Length -eq 0 -and -not $outsider.HasExited) 'callback failure executes no child code and leaves independent sibling alive'
 foreach ($mode in @('parent-timeout','parent-exit')) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $r = Run $mode 2000

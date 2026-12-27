@@ -34,6 +34,6 @@ module.exports = plugin.defineWindow(ctx => {
         return require('./panel').render(env,view,props);
     }});
     ctx.AddCommand({id:'open',title:'Annotation: Open box editor',requiresSession:true,run:()=>ctx.GetService('Layout').OpenPanel('main')});
-    ctx.FocusChanged.Connect(focused=>{if(!focused)for(const env of sessions.values())if(!model.saveBlocked(env.state.save)){model.touch(env.state);env.state.interaction={phase:'idle'};env.changed.Fire();}});
+    ctx.FocusChanged.Connect(focused=>{if(!focused)for(const env of sessions.values())if(!model.saveBlocked(env.state.save))env.actions.cancel();});
     ctx.Disposing.Connect(()=>{for(const env of sessions.values()){env.state.generation++;env.state.lifecycle='disposed';env.selected.clear();env.thumbnails.clear();}sessions.clear();});
 });

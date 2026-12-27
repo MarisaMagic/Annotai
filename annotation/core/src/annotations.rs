@@ -98,6 +98,8 @@ pub struct ApplyIssue {
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ApplyReport {
+    #[serde(default)]
+    pub committed_at_utc: Option<String>,
     pub project_id: String,
     pub revision: u64,
     pub current_revision: u64,
@@ -595,6 +597,7 @@ pub(crate) fn submit_in_store(
     semantics: String,
     import: Option<&crate::coco::ImportIntent>,
 ) -> Result<ApplyReport, ProtocolError> {
+    store::require_v4(&store)?;
     if let Some(report) = crate::history::replay(&store, &request.submission_id, &semantics)? {
         return Ok(report);
     }
@@ -608,6 +611,7 @@ pub(crate) fn submit_in_store(
     };
     let changed = persist(&store, &planned, revision, &request.image_id, actor)?;
     let report = ApplyReport {
+        committed_at_utc: Some(store::commit_time(&store.connection)?),
         project_id: store.info.project_id.clone(),
         revision,
         current_revision: revision,
@@ -700,7 +704,7 @@ pub(crate) fn persist(
             .transpose()
             .map_err(|_| invalid_payload())?;
         c.execute(
-            "INSERT INTO annotation_history VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            "INSERT INTO annotation_history(revision,ordinal,image_id,object_id,actor,before_json,after_json) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![
                 revision as i64,
                 ordinal as i64,

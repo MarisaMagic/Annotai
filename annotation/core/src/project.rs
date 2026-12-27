@@ -3,7 +3,7 @@ use crate::store;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 pub const MAX_PATH_BYTES: usize = 4096;
 
 #[derive(Debug, Deserialize, Serialize)]

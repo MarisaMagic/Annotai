@@ -7,7 +7,7 @@ const gallery = require('./gallery');
 exports.render = function (env, view, props) {
     const s = env.state;
     const bounds = { width: Math.max(100,props.width-24), height: Math.max(100,props.height-390) };
-    if (env.bounds && (env.bounds.width !== bounds.width || env.bounds.height !== bounds.height)) { s.pointer=null; if (!model.saveBlocked(s.save)) { model.touch(s);s.interaction={phase:'idle',selected:s.interaction.selected}; } }
+    if (env.bounds && (env.bounds.width !== bounds.width || env.bounds.height !== bounds.height)) { env.actions.editView(()=>{}); }
     env.bounds = bounds;
     const decoded = s.image.phase === 'ready' ? env.Images.State(s.image.handle) : {status:'empty'};
     const ready = s.image.phase === 'ready' && decoded.status === 'loaded';
@@ -68,7 +68,7 @@ exports.render = function (env, view, props) {
         ...(!busy?[ui.row({gap:4},[button('First page','annotai-first',()=>env.actions.gallery()),...(s.cursor?[button('Next 8','annotai-next',()=>env.actions.gallery(s.cursor))]:[])])]:[]),
         ...(s.history.length?[ui.row({gap:4},[button('Select history target…','annotai-undo',async()=>{
             const id=s.generation;
-            const value=await env.Dialog.SelectAsync({title:'Undo exactly one history target (later same-object changes may refuse)',options:s.history.map(h=>({value:h.revision+':'+h.ordinal,label:'r'+h.revision+':'+h.ordinal+' '+h.actor+' '+h.object_id.slice(0,8)}))});
+            const value=await env.Dialog.SelectAsync({title:'Undo exactly one history target (later same-object changes may refuse)',options:s.history.map(h=>({value:h.revision+':'+h.ordinal,label:'r'+h.revision+':'+h.ordinal+' '+h.actor+' '+h.object_id.slice(0,8)+' · '+(h.committed_at_utc||'Unknown time')}))});
             if(value && id===s.generation){const target=s.history.find(h=>h.revision+':'+h.ordinal===value);if(target)env.actions.undo(target);}
         }),ui.text(s.history.length+' history entries',{size:11})])]:[]),
         ui.text(s.message || 'Draw / select-move / corner resize. Escape cancels; release saves once. Canvas-only Delete, Home, ←/→. No models. Edits do not assert review.',{size:11,color:'text-weak',wrap:true}),

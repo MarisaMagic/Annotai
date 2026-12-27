@@ -331,7 +331,7 @@ fn explicit_v1_upgrade_preserves_identity_index_revision_and_reopens() {
         1
     );
     let p = ok(call("project.upgrade", loc.clone(), Some(&f.id)));
-    assert_eq!(p["schema_version"], 3);
+    assert_eq!(p["schema_version"], 4);
     assert_eq!(p["revision"], 17);
     assert_eq!(p["project_id"], f.id);
     assert_eq!(ok(call("project.open", loc.clone(), Some(&f.id))), p);
@@ -558,7 +558,7 @@ fn history_insert_failure_rolls_back_already_written_object_and_geometry() {
     let c = f.category("thing");
     f.db()
         .execute(
-            "INSERT INTO annotation_history VALUES(3,0,?1,'sentinel','import',NULL,NULL)",
+            "INSERT INTO annotation_history(revision,ordinal,image_id,object_id,actor,before_json,after_json) VALUES(3,0,?1,'sentinel','import',NULL,NULL)",
             [f.image["image_id"].as_str().unwrap()],
         )
         .unwrap();
@@ -654,7 +654,7 @@ fn upgrade_commit_busy_rolls_back_partial_migration_and_can_retry() {
     );
     assert_eq!(
         ok(call("project.upgrade", loc, Some(&f.id)))["schema_version"],
-        3
+        4
     );
     assert_eq!(
         c.query_row("SELECT revision FROM project", [], |r| r.get::<_, i64>(0))

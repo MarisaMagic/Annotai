@@ -119,7 +119,7 @@ fn explicit_create_reopen_custom_location_and_identity_guards() {
     let management = s.0.join("private 管理");
     let payload = json!({"workspace_root":root,"management_directory":management});
     let p = ok(call("project.create", payload.clone(), None));
-    assert_eq!(p["schema_version"], 3);
+    assert_eq!(p["schema_version"], 4);
     assert_eq!(p["revision"], 0);
     assert_eq!(
         p["workspace_root"],
@@ -702,7 +702,7 @@ fn sqlite_schema_revision_foreign_keys_and_busy_handling_are_real() {
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
     c.execute_batch("BEGIN EXCLUSIVE").unwrap();
     code(

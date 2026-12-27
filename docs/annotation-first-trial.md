@@ -52,6 +52,18 @@ GUI 导入器；没有 LLM 时仍可使用受控 core 接口，但不声称这�
 真实检测请另读[本地示例](annotation-model-example.md)，只有已授权环境/权重/图片可执行。
 画布翻图不自动向模型发送图片；`annotai_view` 是显式图像外发，需另获许可。
 
+当前新项目为格式 **4**。旧 v1–v3 保留其原有读取能力，写入前须经 core
+`project.upgrade` 显式升级（传匹配项目 ID 和原管理位置）；GUI 不自动升级。
+迁移004只增加可空提交时间列，旧历史/提交保留 **Unknown time**，不猜测旧日期。
+新历史显示 RFC3339 UTC 提交尝试时间；它不保证精确落盘时刻或可信时钟顺序。
+普通打开可对已确认格式的数据库执行 SQLite 自带崩溃回滚，这不是模式升级；
+无写权限而需要回滚时报 `recovery_required`，保留数据库及其 journal，修复授权后重开，
+不要删除 journal。未知/更高/修改过的模式不尝试可写恢复。
+
+GUI 自身 Paths/Add images 的索引完成会重新核对选中源；拖动中缩放/Fit/1:1/Home
+取消该手势而不保存。Agent 更新在手势或保存占用期间保留待刷新项，安全空闲后消费，
+不抢焦点、不重绑旧草稿至新图片 token。
+
 ## 自动化回归与退出契约
 
 ```powershell
@@ -120,6 +132,11 @@ owned-process 生命周期测试。`PythonPath` 只接受现有 drive-absolute�
 
 Task10 fix1 最终 `task10-fix1-regression/report.json`：**112 core / 84 GUI / 38 script /
 4 wrapper / 7 launcher / 27 isolation / 11 acceptance-contract / 28 owned-process 全通过**；
+后续 whole-change fix wave 的 `final-fix-final-regression/report.json`：**120 core /
+109 GUI / 38 script / 4 wrapper / 7 launcher / 27 isolation / 11 contract / 32 owned-process**
+全部通过；新增真实 hot-journal 首次普通打开、格式4时间迁移、GUI自索引/手势缩放/
+Agent待刷新回归。先前 `final-fix-regression` 因 wrapper 固定35条旧计数失败，已按新增
+60/60恢复测试更新精确契约后完整重跑，未放宽断言。两轮记录均保留。
 默认 scope 仍为 `ACCEPTANCE_BLOCKED`、`milestone_accepted:false`、exit3。
 此前 `task10-final-v2-regression/report.json` 为显式 Regression scope 的 exit0/
 `REGRESSION_PASS_ONLY`（非整阶段通过）；fix1 另用真实执行层 fixture 测成功/失败分类，

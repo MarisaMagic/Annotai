@@ -48,6 +48,7 @@ function Invoke-AnnotationOwnedProcess {
             $TimeoutMilliseconds,$DrainMilliseconds,$CleanupMilliseconds,$created)
         $Record.exit_code=$r.ExitCode; $Record.pid=$r.Pid; $Record.birth_filetime=$r.BirthFileTime
         $Record.reason=$r.Reason; $Record.error=$r.Error; $Record.cleanup_error=$r.CleanupError
+        $Record.native_error_code=$r.NativeErrorCode; $Record.error_operation=$r.ErrorOperation; $Record.exception_type=$r.ExceptionType
         $Record.contained=$r.Assigned; $Record.resumed=$r.Resumed
         $Record.cleanup_complete=$r.CleanupComplete; $Record.logs_closed=$r.LogsClosed; $Record.logs_partial=$r.LogsPartial
         $Record.active_processes_after_cleanup=$r.ActiveAfterCleanup

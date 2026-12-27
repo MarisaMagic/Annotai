@@ -513,7 +513,7 @@ pub fn import(
     let loc = location(&request.workspace_root, &request.management_directory);
     let initial = store::open(&loc, project_id, false)?;
     store::require_id(project_id)?;
-    store::require_v3(&initial)?;
+    store::require_v4(&initial)?;
     let root = Path::new(&initial.info.workspace_root);
     let path = absolute(root, &request.path)?;
     let image_root = absolute(root, &request.image_root)?;

@@ -172,7 +172,7 @@ pub fn index(
         management_directory: request.management_directory,
     };
     let store = store::open(&location, project_id, true)?;
-    store::require_v3(&store)?;
+    store::require_v4(&store)?;
     if project_id.is_none() {
         return Err(error(
             "project_id_required",

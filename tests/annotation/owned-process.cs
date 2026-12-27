@@ -12,6 +12,8 @@ public sealed class AnnotationOwnedResult {
     public int? Pid, ExitCode;
     public long? BirthFileTime;
     public string Reason = "start_failure", Error, CleanupError;
+    public int? NativeErrorCode;
+    public string ErrorOperation, ExceptionType;
     public bool Assigned, Resumed, CleanupComplete, LogsClosed, LogsPartial;
     public uint? ActiveAfterCleanup;
 }
@@ -56,7 +58,7 @@ public static class AnnotationOwnedProcess {
     }
     static IntPtr File(string path,uint access,uint creation,ref SA sa) {
         IntPtr h=CreateFileW(path,access,3,ref sa,creation,0x80,IntPtr.Zero);
-        Require(h!=new IntPtr(-1),"CreateFile "+path); return h;
+        Require(h!=new IntPtr(-1),"CreateFileW"); return h;
     }
     public static AnnotationOwnedResult Run(string exe,string arguments,string cwd,IDictionary environment,string stdout,string stderr,int timeout,int drain,int cleanup,Action<int,long> created) {
         var r=new AnnotationOwnedResult(); var clock=Stopwatch.StartNew();
@@ -96,7 +98,13 @@ public static class AnnotationOwnedProcess {
                 if(!EmptyBy(job,clock,clock.ElapsedMilliseconds+drain)) r.Reason="descendant_drain_timeout";
                 else r.Reason=code==0?"completed":"nonzero_exit";
             }
-        } catch(Exception e) { r.Error=e.Message; }
+        } catch(Exception e) {
+            r.ExceptionType=e.GetType().FullName;
+            var native=e as Win32Exception;
+            if(native!=null) { r.NativeErrorCode=native.NativeErrorCode; r.ErrorOperation=native.Message; }
+            else r.ErrorOperation=processCreated && !r.Resumed?"created_callback":"managed_execution";
+            r.Error=r.ErrorOperation+" failed ("+r.ExceptionType+")";
+        }
         finally {
             long cleanupDeadline=clock.ElapsedMilliseconds+cleanup;
             try {

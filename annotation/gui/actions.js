@@ -36,6 +36,7 @@ exports.create = function (env) {
         return { values, revision };
     }
     async function refreshObjects(id, valid = () => current(id)) {
+        const pending=state().pendingRefresh;
         const result = await pages('annotations.list','objects',{ image_id: id.image_id, content_version: id.content_version }, 1000,valid);
         if (!result || !valid()) return;
         const sourceUpdate = state().sourceUpdate;
@@ -43,7 +44,9 @@ exports.create = function (env) {
         if (result.revision < state().revision) throw new Error('A newer project revision arrived during load. Refresh the image before editing.');
         state().image = { ...state().image, objects: result.values };
         state().revision = result.revision;
+        if(pending && state().pendingRefresh===pending && model.matches(pending.identity,id))state().pendingRefresh=null;
         fire();
+        return true;
     }
     async function categories(valid = viewRequest('categories')) {
         const id = identity();
@@ -90,7 +93,9 @@ exports.create = function (env) {
         state().generation++; const id = { ...identity(), image_id: record.image_id, content_version: record.content_version };
         state().save={phase:'idle'};
         state().externalUpdate=null;
+        state().pendingRefresh=null;
         state().sourceUpdate=null;
+        state().sourceRevision=0;
         env.selected.clear(); state().interaction = { phase: 'idle' }; state().transform = { mode: 'fit' }; state().pointer = null;
         state().image = { phase: 'loading', record }; state().history = []; fire();
         if (record.status !== 'ready') { state().image = { phase: 'error', record, message: record.reason || 'Source unavailable' }; fire(); return; }
@@ -102,7 +107,7 @@ exports.create = function (env) {
             env.selected.put(record.image_id,handle,preview.width*preview.height*4);
             state().image = { phase: 'loading', record, preview: { width: preview.width, height: preview.height }, handle, objects: [] };
             fire(); await refreshObjects(id);
-            if (current(id)) { state().image={...state().image,phase:'ready'}; fire(); }
+            if (current(id)) { state().image={...state().image,phase:'ready'}; fire(); await settle(); }
         } catch (error) { if (current(id)) { state().image = { phase: 'error', record, message: String(error.message) }; fire(); } }
     }
     async function open(create) {
@@ -114,7 +119,7 @@ exports.create = function (env) {
         if (management === null || management === undefined || !valid()) return;
         model.touch(state());
         state().generation++; const generation = state().generation;
-        env.selected.clear(); env.thumbnails.clear(); state().project = { phase: 'loading' }; state().image = { phase: 'empty' }; state().gallery = []; state().categories = []; state().history = []; state().save = { phase: 'idle' }; state().externalUpdate=null; state().sourceUpdate=null; fire();
+        env.selected.clear(); env.thumbnails.clear(); state().project = { phase: 'loading' }; state().image = { phase: 'empty' }; state().gallery = []; state().categories = []; state().history = []; state().save = { phase: 'idle' }; state().externalUpdate=null; state().sourceUpdate=null; state().sourceRevision=0; state().pendingRefresh=null; fire();
         try {
             const info = await env.bridge.call(create ? 'project.create' : 'project.open', { workspace_root: root, management_directory: management || null });
             if (generation !== state().generation) return;
@@ -151,7 +156,7 @@ exports.create = function (env) {
             if(reloadError) state().message+='; current image unavailable: '+reloadError.message+'. Navigate or reindex the source.';
             if (successful && state().history.length) api.history();
             fire();
-            if (successful) await reconcileSource();
+            if (successful) await settle();
         } catch (error) {
             if (owned()) { state().save = model.failed(attempt,String(error.message)); state().interaction = { ...state().interaction, phase: 'error' }; state().pointer=null; fire(); }
         }
@@ -167,6 +172,7 @@ exports.create = function (env) {
         const pending = state().sourceUpdate;
         if (!pending || blocked() || state().interaction.phase !== 'idle') return;
         const record = pending.record;
+        state().pendingRefresh=null; // A source reload reads current objects; old-token events cannot follow it.
         model.touch(state());
         state().generation++;
         env.selected.clear();
@@ -216,23 +222,42 @@ exports.create = function (env) {
             fire();
         }
     }
+    async function settle() {
+        await reconcileSource();
+        const pending=state().pendingRefresh;
+        if (!pending) return;
+        if (!current(pending.identity)) { if(state().pendingRefresh===pending)state().pendingRefresh=null; return; }
+        if (pending.loading || blocked() || state().sourceUpdate || state().interaction.phase!=='idle' || state().image.phase!=='ready') return;
+        pending.loading=true;
+        const validRead=viewRequest('objects');
+        const valid=()=>state().pendingRefresh===pending && validRead();
+        try {
+            if(await refreshObjects(pending.identity,valid)) {
+                if(valid())state().pendingRefresh=null;
+            }
+        } catch(error) { if(valid())message(error); }
+        finally { pending.loading=false; if(state().pendingRefresh===pending && !validRead() && current(pending.identity) && !blocked() && !state().sourceUpdate && state().interaction.phase==='idle') await settle(); }
+    }
     const api = {
         open, select, categories, gallery,
-        editView(change) { if(blocked())return; model.touch(state());change();fire(); },
+        editView(change) { if(blocked())return; model.touch(state());state().interaction={phase:'idle',selected:state().interaction.selected};state().pointer=null;change();fire();return settle(); },
         // Task8 refresh hook: call only for the matching affected image. No focus, scroll, or viewport follow.
         async externalUpdate(id,result) {
             if(!current(id))return;
             state().externalUpdate={submission_id:result.submission_id||null,status:result.status||'dataset',issues:(result.issues||[]).length+(result.conflicts||0)+(result.failed||0),revision:result.current_revision===undefined?result.revision:result.current_revision};
             fire();
             // Do not touch epoch, save owner, draft or viewport. Existing refresh completion predicates own reads.
-            await api.refreshImage(id);
+            state().pendingRefresh={identity:{...id},event:state().externalUpdate,loading:false};
+            await settle();
         },
         async externalIndex(result) {
             if (state().project.phase !== 'ready' || state().lifecycle === 'disposed') return;
             const selected = state().image.record;
             const record = selected && result.entries.find(entry => entry.image_id === selected.image_id);
             let update = Promise.resolve();
-            if (record) {
+            const obsolete=result.revision<(state().sourceRevision||0);
+            if (record && !obsolete) {
+                state().sourceRevision=result.revision;
                 const changed = record.content_version !== selected.content_version || record.status !== 'ready' || state().image.phase !== 'ready' || state().sourceUpdate;
                 if (changed) {
                     // Keep Human identity, draft, epoch and attempt untouched until resolution releases them.
@@ -263,7 +288,7 @@ exports.create = function (env) {
             if(blocked() || !current(id))return;
             model.touch(state());
             if (paths.length > 200) { message('Selected ' + paths.length + ' images. Limit is 200; select a smaller explicit batch. None indexed.'); return; }
-            try { const result = await call('images.index',{ paths }); if (current(id)) { state().message = 'Indexed ' + result.entries.length + ' explicit sources.'; await gallery(); } } catch (error) { if (current(id)) message(error); }
+            try { const result = await call('images.index',{ paths }); if (current(id)) { state().message = 'Indexed ' + result.entries.length + ' explicit sources.'; await api.externalIndex(result); } } catch (error) { if (current(id)) message(error); }
         },
         async index() {
             if (blocked()) { message('Resolve pending save before indexing.'); return; }
@@ -299,10 +324,10 @@ exports.create = function (env) {
                 catch(error) { if(!owned())return;unavailable(error,outcome);state().message='Draft resolved; current source unavailable: '+error.message+'. Navigate or reindex the source.'; }
                 if(!owned())return;
                 state().save={phase:'idle',resolution:{phase:'known',outcome}};
-                state().interaction={phase:'idle'};fire();await reconcileSource();return;
+                state().interaction={phase:'idle'};state().pointer=null;fire();await settle();return;
             }
             state().save = { phase: 'idle' }; state().interaction = { phase: 'idle' }; fire();
-            await reconcileSource();
+            state().pointer=null;await settle();
         },
         async refresh() {
             if (state().project.phase !== 'ready' || blocked() || state().interaction.phase!=='idle') return;
@@ -339,6 +364,7 @@ exports.create = function (env) {
             if (type === 'down') env.Layout.Focus('annotai-viewport');
             for (const effect of result.effects) { if (effect.type === 'transform') state().transform = { mode:'free',...effect.transform }; if (effect.type === 'submit') submit(effect.operations); }
             fire();
+            if(state().interaction.phase==='idle')settle();
         },
         deleteSelected() { const o = state().image.objects && state().image.objects.find(o => o.object_id === state().interaction.selected); if (o) submit([{op:'delete',object_id:o.object_id,expected_version:o.version}]); },
         classSelected() { const o = state().image.objects && state().image.objects.find(o => o.object_id === state().interaction.selected); if (o && state().category) submit([{op:'update',object_id:o.object_id,expected_version:o.version,category_id:state().category,bbox:o.bbox}]); },

@@ -49,6 +49,353 @@ fn counts(f: &Fixture) -> Vec<i64> {
     .collect()
 }
 
+fn hot_fixture(kind: &str) -> (Fixture, Vec<i64>) {
+    let f = Fixture::new();
+    f.apply(
+        "before-crash",
+        json!([f.create(json!([1, 1, 10, 10]))]),
+        Actor::Human,
+    );
+    let before = counts(&f);
+    if kind == "future" {
+        f.db().execute_batch("PRAGMA user_version=99").unwrap();
+    }
+    if kind == "modified" {
+        f.db()
+            .execute_batch(
+                "CREATE TRIGGER foreign_trigger AFTER UPDATE ON project BEGIN SELECT 1; END",
+            )
+            .unwrap();
+    }
+    let db_path = f.root.join(".annotai/project.sqlite3");
+    let old_bytes = std::fs::read(&db_path).unwrap();
+    // A legal bounded COCO payload makes the production submission exceed the
+    // default pager cache. No reader prevents spill and no fault hook is used.
+    let coco = json!({"info":{"description":"x".repeat(12*1024*1024)},"images":[{"id":1,"file_name":"one.png","width":100,"height":80}],"categories":[{"id":1,"name":"vehicle"}],"annotations":[]});
+    std::fs::write(
+        f.root.join("large.json"),
+        serde_json::to_vec(&coco).unwrap(),
+    )
+    .unwrap();
+    // Unknown-format preservation uses an independent real SQLite writer. The
+    // principal regression uses the actual production executable exclusively.
+    let input=serde_json::to_vec(&json!({"version":1,"request_id":"hot","operation":"coco.import","project_id":f.id,"payload":{"workspace_root":f.root,"path":"large.json","image_root":f.root,"source_namespace":"hot-fixture","submission_id":"crash-large","images":[{"external_id":1,"image_id":f.image["image_id"],"content_version":f.image["content_version"]}],"categories":[{"external_id":1,"category_id":f.category}]}})).unwrap();
+    let mut child = if kind == "known" {
+        spawn(&f, &input, &[])
+    } else {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "unknown_hot_writer_child", "--nocapture"])
+            .env("ANNOTAI_TEST_HOT_DB", &db_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let journal = f.root.join(".annotai/project.sqlite3-journal");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut hot = false;
+    while Instant::now() < deadline {
+        if let Ok(bytes) = std::fs::read(&journal) {
+            if bytes.len() > 512
+                && bytes[..8] == [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
+                && db_path.metadata().unwrap().len() > old_bytes.len() as u64
+            {
+                hot = true;
+                break;
+            }
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    let _ = child.kill();
+    common::wait(&mut child, Duration::from_secs(10));
+    assert!(
+        hot,
+        "production writer must spill a real hot journal before termination"
+    );
+    assert!(
+        db_path.metadata().unwrap().len() > old_bytes.len() as u64,
+        "database pages actually spilled"
+    );
+    (f, before)
+}
+#[test]
+fn unknown_hot_writer_child() {
+    let Some(path) = std::env::var_os("ANNOTAI_TEST_HOT_DB") else {
+        return;
+    };
+    let c = Connection::open(path).unwrap();
+    c.execute_batch(
+        "PRAGMA cache_size=10; BEGIN IMMEDIATE; UPDATE project SET revision=revision+1",
+    )
+    .unwrap();
+    c.execute("INSERT INTO annotation_submissions(submission_id,image_id,content_version,actor,semantics_json,outcome_json) SELECT 'unknown-hot',image_id,'token','agent',?1,'{}' FROM images LIMIT 1",["x".repeat(12*1024*1024)]).unwrap();
+    std::thread::sleep(Duration::from_secs(30)); // Parent kills only this retained child.
+}
+#[test]
+fn migration_disruption_child() {
+    let Some(path) = std::env::var_os("ANNOTAI_TEST_MIGRATION_DB") else {
+        return;
+    };
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch("BEGIN IMMEDIATE").unwrap();
+    c.execute_batch(include_str!("../migrations/004_commit_time.sql"))
+        .unwrap();
+    std::fs::write(
+        std::path::Path::new(&path).with_extension("ready"),
+        b"migration-uncommitted",
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(30));
+}
+#[test]
+fn unknown_hot_formats_are_refused_without_database_or_journal_mutation() {
+    for (kind, expected) in [
+        ("future", "unsupported_schema"),
+        ("modified", "invalid_project"),
+    ] {
+        let (f, _) = hot_fixture(kind);
+        let db = f.root.join(".annotai/project.sqlite3");
+        let journal = f.root.join(".annotai/project.sqlite3-journal");
+        let before = std::fs::read(&db).unwrap();
+        let before_journal = std::fs::read(&journal).unwrap();
+        code(f.call("project.open", json!({})), expected);
+        assert!(std::fs::read(&db).unwrap() == before);
+        assert!(std::fs::read(&journal).unwrap() == before_journal);
+    }
+}
+#[test]
+fn normal_open_first_consumer_recovers_real_spilled_hot_journal() {
+    let (f, before) = hot_fixture("known");
+    // FIRST SQLite consumer after the kill is the ordinary production open.
+    // In particular, no Fixture::db/counts/writable pre-recovery is permitted here.
+    let open=serde_json::to_vec(&json!({"version":1,"request_id":"first-open","operation":"project.open","project_id":f.id,"payload":{"workspace_root":f.root}})).unwrap();
+    let result = common::run(&open, Some(&f.root));
+    let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(
+        result.status.success(),
+        "normal first open failed: {response}"
+    );
+    assert_eq!(ok(response)["project_id"], f.id);
+    assert_eq!(counts(&f), before);
+    assert_eq!(f.objects()[0]["protected"], true);
+    assert_eq!(
+        ok(f.call(
+            "annotations.submission",
+            json!({"submission_id":"crash-large"})
+        ))["outcome"],
+        Value::Null
+    );
+}
+
+#[test]
+fn hot_readonly_project_reports_actionable_recovery_then_normal_open_recovers() {
+    let (f, before) = hot_fixture("known");
+    let path = f.root.join(".annotai/project.sqlite3");
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&path, readonly).unwrap();
+    let response = f.call("project.open", json!({}));
+    std::fs::set_permissions(&path, original).unwrap();
+    code(response, "recovery_required");
+    ok(f.call("project.open", json!({})));
+    assert_eq!(counts(&f), before);
+}
+
+#[test]
+fn explicit_v3_upgrade_preserves_legacy_json_and_unknown_times_and_rolls_back_busy() {
+    let f = Fixture::new();
+    f.apply(
+        "legacy",
+        json!([f.create(json!([1, 1, 10, 10]))]),
+        Actor::Agent,
+    );
+    let dir = f.root.join("v3-legacy");
+    std::fs::create_dir(&dir).unwrap();
+    let c = Connection::open(dir.join("project.sqlite3")).unwrap();
+    c.execute_batch(include_str!("../migrations/001_initial.sql"))
+        .unwrap();
+    c.execute_batch(include_str!("../migrations/002_annotations.sql"))
+        .unwrap();
+    c.execute_batch(include_str!("../migrations/003_protection.sql"))
+        .unwrap();
+    c.execute(
+        "ATTACH DATABASE ?1 AS original",
+        [f.root.join(".annotai/project.sqlite3").to_str().unwrap()],
+    )
+    .unwrap();
+    for t in [
+        "project",
+        "sources",
+        "images",
+        "categories",
+        "objects",
+        "box_geometries",
+        "annotation_history",
+        "annotation_submissions",
+        "annotation_conflicts",
+        "annotation_history_links",
+        "category_history",
+        "category_protection",
+    ] {
+        let columns = match t {
+            "annotation_history" => {
+                "revision,ordinal,image_id,object_id,actor,before_json,after_json"
+            }
+            "annotation_submissions" => {
+                "submission_id,image_id,content_version,actor,semantics_json,outcome_json"
+            }
+            "category_history" => "revision,ordinal,category_id,actor,before_json,after_json",
+            _ => "*",
+        };
+        c.execute_batch(&format!(
+            "INSERT INTO {t} SELECT {columns} FROM original.{t}"
+        ))
+        .unwrap();
+    }
+    c.execute_batch("DETACH DATABASE original").unwrap();
+    let outcome: String = c
+        .query_row("SELECT outcome_json FROM annotation_submissions", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let mut legacy: Value = serde_json::from_str(&outcome).unwrap();
+    legacy.as_object_mut().unwrap().remove("committed_at_utc");
+    let outcome = serde_json::to_string(&legacy).unwrap();
+    c.execute(
+        "UPDATE annotation_submissions SET outcome_json=?1",
+        [&outcome],
+    )
+    .unwrap();
+    let loc = json!({"management_directory":dir});
+    let history_before: String = c
+        .query_row("SELECT after_json FROM annotation_history", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let bytes = std::fs::read(dir.join("project.sqlite3")).unwrap();
+    assert_eq!(ok(f.call("project.open", loc.clone()))["schema_version"], 3);
+    let mut query = loc.clone();
+    query["image_id"] = f.image["image_id"].clone();
+    assert_eq!(
+        ok(f.call("annotations.history", query.clone()))["history"][0]["committed_at_utc"],
+        Value::Null
+    );
+    assert_eq!(std::fs::read(dir.join("project.sqlite3")).unwrap(), bytes);
+    c.execute_batch("BEGIN; SELECT * FROM project").unwrap();
+    code(f.call("project.upgrade", loc.clone()), "storage_busy");
+    c.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    let db = dir.join("project.sqlite3");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "migration_disruption_child", "--nocapture"])
+        .env("ANNOTAI_TEST_MIGRATION_DB", &db)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until(|| db.with_extension("ready").exists());
+    child.kill().unwrap();
+    common::wait(&mut child, Duration::from_secs(10));
+    // Ordinary project.open is again first DB consumer after interruption.
+    assert_eq!(ok(f.call("project.open", loc.clone()))["schema_version"], 3);
+    ok(f.call("project.upgrade", loc));
+    assert_eq!(
+        c.query_row("SELECT outcome_json FROM annotation_submissions", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        outcome
+    );
+    assert_eq!(
+        c.query_row("SELECT after_json FROM annotation_history", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        history_before
+    );
+    for t in [
+        "annotation_history",
+        "annotation_submissions",
+        "category_history",
+    ] {
+        assert_eq!(
+            c.query_row(
+                &format!("SELECT count(*) FROM {t} WHERE committed_at_utc IS NOT NULL"),
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+    assert_eq!(
+        ok(f.call("annotations.history", query))["history"][0]["committed_at_utc"],
+        Value::Null
+    );
+    let mut retry = f.payload("legacy", json!([f.create(json!([1, 1, 10, 10]))]));
+    retry["management_directory"] = json!(dir);
+    let replay = ok(f.call("annotations.apply", retry));
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["committed_at_utc"], Value::Null);
+}
+
+#[test]
+fn atomic_commit_history_submission_and_category_times_are_utc_and_replay_stable() {
+    let f = Fixture::new();
+    let report = f.apply(
+        "timed",
+        json!([
+            f.create(json!([1, 1, 5, 5])),
+            f.create(json!([20, 1, 5, 5]))
+        ]),
+        Actor::Human,
+    );
+    let timestamp = report["committed_at_utc"]
+        .as_str()
+        .expect("commits expose a UTC timestamp");
+    assert_eq!(timestamp.len(), 24);
+    assert!(timestamp.ends_with('Z'));
+    assert_eq!(&timestamp[10..11], "T");
+    let history = ok(f.call(
+        "annotations.history",
+        json!({"image_id":f.image["image_id"]}),
+    ));
+    assert_eq!(history["history"].as_array().unwrap().len(), 2);
+    for record in history["history"].as_array().unwrap() {
+        assert_eq!(record["committed_at_utc"], timestamp);
+    }
+    let replay = f.apply(
+        "timed",
+        json!([
+            f.create(json!([1, 1, 5, 5])),
+            f.create(json!([20, 1, 5, 5]))
+        ]),
+        Actor::Human,
+    );
+    assert_eq!(replay["committed_at_utc"], timestamp);
+    assert_eq!(
+        ok(f.call("annotations.submission", json!({"submission_id":"timed"})))["outcome"]
+            ["committed_at_utc"],
+        timestamp
+    );
+    let noop = f.apply("empty-timed", json!([]), Actor::Agent);
+    assert!(noop["committed_at_utc"].is_string());
+    let c = f.db();
+    assert!(c
+        .query_row("SELECT committed_at_utc FROM category_history", [], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .unwrap()
+        .is_some());
+    assert_eq!(ok(f.call("project.open", json!({})))["schema_version"], 4);
+}
+
 #[test]
 fn real_process_termination_during_commit_recovers_old_state_then_retry_commits_once() {
     let f = Fixture::new();
@@ -206,8 +553,15 @@ fn v2_read_only_open_explicit_additive_upgrade_preserves_records_and_deleted_ide
         "box_geometries",
         "annotation_history",
     ] {
-        c.execute_batch(&format!("INSERT INTO {t} SELECT * FROM original.{t}"))
-            .unwrap();
+        let columns = if t == "annotation_history" {
+            "revision,ordinal,image_id,object_id,actor,before_json,after_json"
+        } else {
+            "*"
+        };
+        c.execute_batch(&format!(
+            "INSERT INTO {t} SELECT {columns} FROM original.{t}"
+        ))
+        .unwrap();
     }
     c.execute_batch("DETACH DATABASE original").unwrap();
     let history:Vec<String>=c.prepare("SELECT coalesce(before_json,'')||coalesce(after_json,'') FROM annotation_history ORDER BY revision,ordinal").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
@@ -233,7 +587,7 @@ fn v2_read_only_open_explicit_additive_upgrade_preserves_records_and_deleted_ide
     );
     assert_eq!(
         ok(f.call("project.upgrade", loc.clone()))["schema_version"],
-        3
+        4
     );
     assert_eq!(ok(f.call("project.open", loc))["project_id"], f.id);
     let after:Vec<String>=c.prepare("SELECT coalesce(before_json,'')||coalesce(after_json,'') FROM annotation_history ORDER BY revision,ordinal").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
@@ -295,8 +649,15 @@ fn legacy_category_restore_uncertainty_refuses_agent_undo_after_real_v2_upgrade(
         "box_geometries",
         "annotation_history",
     ] {
-        c.execute_batch(&format!("INSERT INTO {t} SELECT * FROM original.{t}"))
-            .unwrap();
+        let columns = if t == "annotation_history" {
+            "revision,ordinal,image_id,object_id,actor,before_json,after_json"
+        } else {
+            "*"
+        };
+        c.execute_batch(&format!(
+            "INSERT INTO {t} SELECT {columns} FROM original.{t}"
+        ))
+        .unwrap();
     }
     c.execute_batch("DETACH DATABASE original").unwrap();
     // The real v2 format has no category history/actor column. A v2 Human rename
@@ -435,7 +796,7 @@ fn v3_upgrade_commit_failure_preserves_v2_until_explicit_retry() {
     );
     assert_eq!(
         ok(f.call("project.upgrade", json!({"management_directory":dir})))["schema_version"],
-        3
+        4
     );
 }
 

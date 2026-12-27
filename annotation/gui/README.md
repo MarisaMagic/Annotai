@@ -179,3 +179,16 @@ new annotation writes/pointer commits are blocked. Explicit Cancel (and the exis
 durable outcome lookup when uncertain), or a successful in-flight save completion,
 releases ownership before guarded new-source reconciliation. It never rebinds a Human
 request to the new token or bypasses core source-version validation.
+
+The GUI's own **Paths… / Add images…** completion uses the same source reconciliation,
+captured project/image generation and token guards as Agent indexing. External viewport
+changes (wheel/buttons, Fit, 1:1, Home, layout resize) cancel active gestures without
+an implicit write; their eventual pointer-up is a no-op. A pan gesture's own transform
+effects do not cancel itself. Agent annotation notifications retain one coalesced pending
+refresh per current identity while Human gestures/saves own the image. Cancel/no-op-up
+or save resolution consumes it once safely idle; reads invalidated by a newer gesture
+remain pending. Source reconciliation has priority; old-token events never follow it.
+No polling, focus/selection/viewport follow, or Human request rebinding is introduced.
+History target labels show saved RFC3339 UTC commit-attempt time, or **Unknown time**
+for legacy records. Existing projects need explicit `project.upgrade` to format4 before
+writing; opens/queries never upgrade them.

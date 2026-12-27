@@ -179,7 +179,7 @@ pub fn apply(
         true,
     )?;
     store::require_id(project_id)?;
-    store::require_v3(&store)?;
+    store::require_v4(&store)?;
     let c = &store.connection;
     let mut history: Vec<(String, Option<Category>, Option<Category>)> = Vec::new();
     let mut changed = Vec::new();
@@ -320,6 +320,7 @@ pub fn apply(
     } else {
         store::next_revision(&store)?
     };
+    let committed_at_utc = store::commit_time(c)?;
     for (ordinal, (id, before, after)) in history.iter().enumerate() {
         let encode = |v: &Option<Category>| {
             v.as_ref()
@@ -328,14 +329,15 @@ pub fn apply(
                 .map_err(|_| invalid_payload())
         };
         c.execute(
-            "INSERT INTO category_history VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO category_history VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![
                 revision as i64,
                 ordinal as i64,
                 id,
                 actor.label(),
                 encode(before)?,
-                encode(after)?
+                encode(after)?,
+                committed_at_utc
             ],
         )
         .map_err(db_error)?;
