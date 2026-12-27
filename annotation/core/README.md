@@ -10,10 +10,12 @@ All payloads are typed and reject unknown fields. Paths are nonempty UTF-8 strin
 | --- | --- | --- | --- |
 | `project.create` | `{workspace_root, management_directory?}` | optional; if supplied must match an existing project | `ProjectInfo` |
 | `project.open` | same | optional; if supplied must match | `ProjectInfo` |
+| `project.resolve` | same | unused | canonical `ProjectLocation`, read-only, no storage initialization |
 | `project.upgrade` | same | required and matching | `ProjectInfo` |
 | `images.index` | `{workspace_root, management_directory?, paths}` | required and matching | `IndexResult` |
 | `images.list` | `{workspace_root, management_directory?, cursor?, limit?}` | required and matching | `ImagePage` |
 | `images.preview` | `{workspace_root, management_directory?, image_id, content_version, max_side?}` | required and matching | `preview::Preview` |
+| `images.view` | preview fields plus `crop?:{x,y,width,height},overlay?:bool` | required and matching | `preview::View` |
 
 Only explicit create initializes storage. Repeating create on a valid same-root project reopens without resetting ID/schema/revision. New creation requires an empty management directory (or one not yet present), atomically reserves a nonexistent database, and initializes it transactionally. Pre-existing empty/unrelated/malformed/future-version files are never replaced. Open/list do not create directories, databases, or run migrations. A failed first initialization can leave the newly reserved empty database/directory for manual inspection; no user file is automatically deleted.
 
@@ -96,6 +98,19 @@ Operation error codes: `invalid_payload`, `invalid_workspace`, `invalid_manageme
 
 `Preview {project_id:String,revision:u64,image_id:String,content_version:String,raw_width:u32,raw_height:u32,width:u32,height:u32,raw_per_preview:[f64;2],format:String,encoded:Vec<u8>}`. JSON `encoded` is a bounded array of bytes (worst-case JSON <1.81 MB); no base64/original file bytes retained. `width,height` are actual returned decoded dimensions, `raw_per_preview=[raw_width/width,raw_height/height]`, raw origin[0,0]. Image and boxes compose in raw coordinates; preview rounding must not redefine raw dimensions. Unavailable/nonidentity/unknown EXIF refuses `image_unavailable`; replaced bytes refuse `source_changed`, reindexed mismatching token `source_version_conflict`; oversized side/unknown path field `invalid_payload`; decode/output errors remain explicit (`decode_failed`, `decode_limit`, `preview_limit`).
 
+`images.view` reuses these exact source/EXIF/token/decode/encoded-byte limits. Optional
+integer raw crop must have positive dimensions and lie wholly inside the raw image;
+no clamp or arbitrary path. `preview::View` flattens Preview and adds
+`raw_origin:[u32;2],raw_extent:[u32;2],coordinate_basis:"raw_pixels",overlay:bool,overlay_objects:usize`.
+`raw_per_preview=[crop_width/width,crop_height/height]`; raw point = origin +
+returned point × scale. Without crop the extent is the whole raw image. A small crop
+can deliver original pixel detail, but adaptive output reduction still applies and
+actual dimensions are authoritative. Optional overlay reads **saved core objects**,
+≤1000, with one revision across all pages (`view_changed` otherwise), amber protected /
+green ordinary edges, no fabricated crop-boundary edges or guessed labels. Source
+bytes/revision unchanged. The underlying full source still decodes within the existing
+128 MiB budget; this is not an unlimited tiled decoder or filesystem snapshot.
+
 ## Flat categories and validated boxes (v3)
 
 Core storage/protection contract; GUI and model bridges remain future work. No hierarchy, auto-matching, replace-all, model invocation or GUI transform. Bounded COCO detection conversion is documented below.
@@ -108,7 +123,7 @@ All following payloads reject unknown fields and require a matching envelope `pr
 | `categories.apply` | `operations:CategoryOperation[]` | `categories::ApplyReport` |
 | `annotations.list` | `image_id:string, content_version:string, cursor?:string, limit?:u32` | `ObjectPage` |
 | `annotations.apply` | `submission_id:string, image_id:string, content_version:string, operations:Change[]` | `annotations::ApplyReport` |
-| `annotations.apply_file` | `path:string` | same annotation report |
+| `annotations.apply_file` | `path:string` | flattened annotation report plus actual `image_id,content_version` |
 | `annotations.submission` | `submission_id:string` | `history::SubmissionResult` |
 | `annotations.conflicts` | `image_id:string, cursor?:string, limit?:u32` | `history::ConflictPage` |
 | `annotations.history` | `image_id:string, cursor?:string, limit?:u32` | `history::HistoryPage` |
@@ -124,7 +139,7 @@ categories::list(categories::ListRequest, Option<&str>) -> Result<CategoryPage, 
 categories::apply(categories::ApplyRequest, Option<&str>, Actor) -> Result<categories::ApplyReport, ProtocolError>;
 annotations::list(annotations::ListRequest, Option<&str>) -> Result<ObjectPage, ProtocolError>;
 annotations::apply_changes(ChangeSet, Option<&str>, Actor) -> Result<annotations::ApplyReport, ProtocolError>;
-annotation_files::apply_file(FileRequest, Option<&str>, Actor) -> Result<annotations::ApplyReport, ProtocolError>;
+annotation_files::apply_file(FileRequest, Option<&str>, Actor) -> Result<annotation_files::FileReport, ProtocolError>;
 geometry::BBox::validate(&self, width:u32, height:u32) -> Result<(), ProtocolError>;
 protocol::execute_with_actor(Request, Actor) -> Response;
 history::submission(SubmissionRequest, Option<&str>) -> Result<SubmissionResult, ProtocolError>;
@@ -204,6 +219,18 @@ Additional top-level errors: `upgrade_required`, `image_not_found`, `image_unava
 ## Bounded COCO detection import/export (v3)
 
 `coco.import` and `coco.export` require an existing explicit v3 project and matching envelope project ID. They never create/upgrade/index a project, create categories, scan roots, install tools, copy images, replace all annotations, delete missing labels, or modify input files. Standard executable/default Agent routing supports these fixed conversion operations; the adapter supplies `Actor::Import` internally, not from JSON or a CLI actor flag. All request/binding types deny unknown fields. Public Rust API:
+
+Read-only `coco.inspect` accepts `{workspace_root,management_directory?,path,image_root}`
+and matching project ID. It reuses the original bounded parser/path/reference/geometry
+validation and returns `{project_id,revision,source_path,source_digest,image_root,
+images:[{external_id,path,width,height}],categories:[{external_id,name}],annotation_count,unsupported}`.
+No annotation dump, indexing, category creation or imported marker. Preparation is
+bounded to200 categories as well as200 images. Use returned explicit paths with ordinary
+`images.index` (input-order entries), create selected missing categories through
+`categories.apply`, and pass explicit mappings to `coco.import`. Reusing an existing
+category is an explicit user/Agent choice, not an automatic name merge. Import rereads
+the original file and retains original bytes' digest/semantics as before. The inspection
+manifest is not write authority or a guarantee the input/source stays unchanged.
 
 ```rust
 coco::import(coco::ImportRequest, Option<&str>) -> Result<coco::ImportReport, ProtocolError>;

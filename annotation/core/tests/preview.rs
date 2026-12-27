@@ -116,6 +116,10 @@ fn preview_refuses_arbitrary_paths_and_unproven_orientation() {
         call("images.preview", payload.clone(), Some(id))["error"]["code"],
         "image_unavailable"
     );
+    assert_eq!(
+        call("images.view", payload.clone(), Some(id))["error"]["code"],
+        "image_unavailable"
+    );
     let mut arbitrary = payload;
     arbitrary["path"] = json!(source);
     assert_eq!(

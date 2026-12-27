@@ -87,6 +87,7 @@ exports.create = function (env) {
         model.touch(state());
         state().generation++; const id = { ...identity(), image_id: record.image_id, content_version: record.content_version };
         state().save={phase:'idle'};
+        state().externalUpdate=null;
         env.selected.clear(); state().interaction = { phase: 'idle' }; state().transform = { mode: 'fit' }; state().pointer = null;
         state().image = { phase: 'loading', record }; state().history = []; fire();
         if (record.status !== 'ready') { state().image = { phase: 'error', record, message: record.reason || 'Source unavailable' }; fire(); return; }
@@ -110,7 +111,7 @@ exports.create = function (env) {
         if (management === null || management === undefined || !valid()) return;
         model.touch(state());
         state().generation++; const generation = state().generation;
-        env.selected.clear(); env.thumbnails.clear(); state().project = { phase: 'loading' }; state().image = { phase: 'empty' }; state().gallery = []; state().categories = []; state().history = []; state().save = { phase: 'idle' }; fire();
+        env.selected.clear(); env.thumbnails.clear(); state().project = { phase: 'loading' }; state().image = { phase: 'empty' }; state().gallery = []; state().categories = []; state().history = []; state().save = { phase: 'idle' }; state().externalUpdate=null; fire();
         try {
             const info = await env.bridge.call(create ? 'project.create' : 'project.open', { workspace_root: root, management_directory: management || null });
             if (generation !== state().generation) return;
@@ -162,6 +163,13 @@ exports.create = function (env) {
         open, select, categories, gallery,
         editView(change) { if(blocked())return; model.touch(state());change();fire(); },
         // Task8 refresh hook: call only for the matching affected image. No focus, scroll, or viewport follow.
+        async externalUpdate(id,result) {
+            if(!current(id))return;
+            state().externalUpdate={submission_id:result.submission_id||null,status:result.status||'dataset',issues:(result.issues||[]).length+(result.conflicts||0)+(result.failed||0),revision:result.current_revision===undefined?result.revision:result.current_revision};
+            fire();
+            // Do not touch epoch, save owner, draft or viewport. Existing refresh completion predicates own reads.
+            await api.refreshImage(id);
+        },
         async refreshImage(id) {
             if(!current(id) || state().image.phase!=='ready' || blocked() || state().interaction.phase!=='idle')return;
             const valid=viewRequest('objects');

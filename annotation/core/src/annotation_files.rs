@@ -27,7 +27,7 @@ pub fn apply_file(
     request: FileRequest,
     project_id: Option<&str>,
     actor: Actor,
-) -> Result<ApplyReport, ProtocolError> {
+) -> Result<FileReport, ProtocolError> {
     crate::store::require_id(project_id)?;
     if !project::valid_path(&request.path) {
         return Err(invalid_payload());
@@ -90,7 +90,9 @@ pub fn apply_file(
         return Err(too_large());
     }
     let batch: FileBatch = serde_json::from_slice(&bytes).map_err(|_| invalid_payload())?;
-    annotations::apply_changes(
+    let image_id = batch.image_id.clone();
+    let content_version = batch.content_version.clone();
+    let outcome = annotations::apply_changes(
         ChangeSet {
             submission_id: batch.submission_id,
             workspace_root: location.workspace_root,
@@ -101,5 +103,17 @@ pub fn apply_file(
         },
         project_id,
         actor,
-    )
+    )?;
+    Ok(FileReport {
+        outcome,
+        image_id,
+        content_version,
+    })
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct FileReport {
+    #[serde(flatten)]
+    pub outcome: ApplyReport,
+    pub image_id: String,
+    pub content_version: String,
 }

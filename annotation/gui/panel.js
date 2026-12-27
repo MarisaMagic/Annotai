@@ -52,6 +52,7 @@ exports.render = function (env, view, props) {
             ]),
         ]:[]),
         ui.text('Save: '+s.save.phase+' / '+s.interaction.phase+' · key='+(s.lastKey||'—')+(s.save.message?' — '+s.save.message:'')+(selected?' | selected '+selected.object_id.slice(0,8)+' v'+selected.version+' protected='+selected.protected:''),{size:11,color:s.save.phase==='error'?'status-warning':'text-weak',truncate:true}),
+        ...(s.externalUpdate?[ui.text('Agent update: '+s.externalUpdate.status+' · issues '+s.externalUpdate.issues+' · '+(s.externalUpdate.submission_id||'dataset')+' (refresh saved data when idle)',{size:11,color:'text-weak',truncate:true})]:[]),
         ...(s.save.phase==='error'?[ui.row({gap:4},[button('Retry exact save','annotai-retry',()=>env.actions.retry()),button('Cancel draft','annotai-cancel',()=>env.actions.cancel())])]:[]),
         ui.frame({key:'annotai-viewport',w:bounds.width,h:bounds.height,clip:true,focusable:true,fill:'surface-1',keys:['Escape','Delete','Home','ArrowLeft','ArrowRight'],onKey:event=>env.actions.key(event)},[
             ...(ready?[

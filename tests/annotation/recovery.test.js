@@ -18,6 +18,19 @@ function setup() {
 }
 const tests=[];
 function test(name,fn){tests.push({name,fn});}
+test('Agent conflict notification preserves resolving Human owner and gesture while surfacing conflict-only outcome',async()=>{
+    const {env,s,failed}=setup();failed();s.save.phase='resolving';const owner=s.save,draft=s.interaction,epoch=s.editEpoch;
+    await env.actions.externalUpdate(model.identity(s),{status:'conflict',revision:1,issues:[{code:'protected_object'}],submission_id:'agent'});
+    assert.equal(s.save,owner);assert.equal(s.interaction,draft);assert.equal(s.editEpoch,epoch);assert.equal(s.externalUpdate.submission_id,'agent');
+    await env.actions.externalUpdate(model.identity(s),{conflicts:2,failed:1,images:[]});
+    assert.equal(s.externalUpdate.issues,3);assert.equal(s.externalUpdate.status,'dataset');assert.equal(s.save,owner);
+});
+test('external update badge cannot leak into a later selected image',async()=>{
+    const {env,s}=setup();s.externalUpdate={status:'conflict',issues:1};
+    env.bridge.call=async op=>op==='images.preview'?{width:100,height:100,encoded:[1]}:{objects:[],revision:1,next_cursor:null};
+    await env.actions.select({image_id:'b',content_version:'vb',status:'ready'});
+    assert.equal(s.externalUpdate,null);
+});
 for(const error of ['source_changed','image_unavailable: missing','source_version_conflict']) test('known null lookup permits discard and reindex after '+error,async()=>{
     const {env,s,calls,failed}=setup();failed();
     env.bridge.call=async(op,payload)=>{calls.push({op,payload});if(op==='annotations.submission')return {outcome:null};if(op==='annotations.list')throw new Error(error);return {entries:[],images:[],revision:2,next_cursor:null};};

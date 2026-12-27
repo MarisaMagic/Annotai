@@ -129,11 +129,13 @@ pub fn execute_with_actor(request: Request, actor: crate::annotations::Actor) ->
             error: None,
         },
         "project.create"
+        | "project.resolve"
         | "project.open"
         | "project.upgrade"
         | "images.index"
         | "images.list"
         | "images.preview"
+        | "images.view"
         | "categories.list"
         | "categories.apply"
         | "annotations.list"
@@ -144,8 +146,16 @@ pub fn execute_with_actor(request: Request, actor: crate::annotations::Actor) ->
         | "annotations.undo"
         | "annotations.apply_file"
         | "coco.import"
+        | "coco.inspect"
         | "coco.export" => {
             let result = match request.operation.as_str() {
+                "project.resolve" => typed(request.payload, crate::project::resolve),
+                "coco.inspect" => typed(request.payload, |p| {
+                    crate::coco::inspect(p, request.project_id.as_deref())
+                }),
+                "images.view" => typed(request.payload, |p| {
+                    crate::preview::view(p, request.project_id.as_deref())
+                }),
                 "images.preview" => typed(request.payload, |p| {
                     crate::preview::preview(p, request.project_id.as_deref())
                 }),

@@ -63,8 +63,9 @@ verification**. This is pending integration, not a user decision to remove impor
 
 - SQLite/schema/source tokens/versions/protection/history/undo/export authority
   remain in `annotation/core`; no direct DB or arbitrary file reader in GUI.
-- Fixed `--actor human` is an out-of-payload controlled invocation, **not an OS
-  authentication or sandbox boundary**. No model integration/MCP mutation tools.
+- Fixed `--actor human` is an out-of-payload controlled GUI invocation, **not an OS
+  authentication or sandbox boundary**. MCP uses a separate `agent_bridge.js` with
+  **no CLI arguments**, never this Human bridge.
 - Project identity includes canonical root, management directory and project ID.
   Window state is isolated by server/session/workspace; image async completions
   additionally require generation/image/content identity. Background refresh
@@ -90,3 +91,74 @@ verification**. This is pending integration, not a user decision to remove impor
 - Tests: `scripts/annotation.ps1 -Action TestGui` runs the real pure modules with
   private Bun, missing modules/runtime fail explicitly. No desktop test harness
   or mock GPU/OS-input claims; native captures are separate evidence.
+
+## Agent tools (opt-in Annotation launch)
+
+Explicit unique catalog names: **annotai_query**, **annotai_view**, **annotai_apply**,
+**annotai_dataset**. Host catalog preserves these names; `/api/mcp` does not enumerate
+desktop attached tools. Configured backend may expose them through its `rune` namespace;
+do not infer a plugin prefix. Standard platform MCP permission/data-flow approval still
+applies; `CanWrite` is not user authorization for arbitrary paths or model fees.
+
+The caller's actual SDK session and routed target are independently resolved from
+`Sessions.List({server:'*'})`; ambiguous/missing sessions refuse. Both must share the
+same server and workspace, actual endpoint must equal the explicit private `--server`
+launch target, sameMachine/live/can-write required. Canonical identities come from
+read-only core `project.resolve`; there is no active-image/project fallback. Tools bind
+per **caller** session, including a subagent routed to an ancestor, by explicit dataset
+open/create. Root is fixed to that caller workspace; alternate management directory is
+explicit. At most3 bindings. Every later call validates the binding and captures fixed
+root/management/project/caller/target/server/generation through all awaits. Rebinding
+does not redirect an in-flight call or repaint an unrelated GUI.
+
+Tool arguments (unknown/authority fields rejected; core typed payloads authoritative):
+
+- `annotai_query {kind:project|images|classes|objects|history|conflicts|submission,
+  image_id?,content_version?,submission_id?,cursor?,limit?}`. Objects require image+token;
+  history/conflicts image; submission stable ID. Default page50, range1–200. No all-project
+  label snapshot. Ordinary text results capped250000 characters.
+- `annotai_view {image_id,content_version,max_side?,crop?:{x,y,width,height},overlay?}`.
+  **Explicit image input to the configured model**, not passive UI display. Indexed
+  identity only; no path/URL. Returns actual base64 MCP image plus truthful raw origin,
+  extent, returned dimensions, scale/token/revision/overlay metadata. Crop uses integer
+  raw pixels; max side1–4096; encoded450000-byte adaptive cap. Raw = origin + returned
+  pixel × raw_per_preview. Overlay uses saved core objects≤1000. Full-frame downsample
+  is not original-detail proof; inspect small crops and read actual scale.
+- `annotai_apply {mode:changes|file|undo,project_id,...}`. Changes additionally require
+  `{submission_id,image_id,content_version,operations}` (≤200 common core changes).
+  Undo instead uses `{submission_id,image_id,content_version,revision,ordinal}`.
+  File accepts only `{path}` in addition to mode/project, one selected≤1MiB JSON
+  **FileBatch**, no scanner/envelope/location/actor fields:
+  `{"submission_id":"run-1","image_id":"<id>","content_version":"<token>","operations":[{"op":"create","category_id":"<class>","bbox":[700,500,120,80]}]}`.
+  File response identifies the actual affected image/token from parsed core input.
+  Human protection/conflicts/source validation remain unchanged. No retry loop:
+  timeout means unknown; query submission ID, then resend exact semantics only if absent.
+- `annotai_dataset {action,project_id?,management_directory?,options?}`. Create/open
+  canonical caller workspace, optional explicit management directory, returns project ID.
+  Other actions require that exact project ID; options are:
+  `check {}`, `index {paths}`, `classes {operations}`, `inspect_coco {path,image_root}`,
+  `import_coco {path,image_root,source_namespace,submission_id,images,categories}`,
+  `export_coco {image_ids,destination,path?,image_root?,source_namespace?}`. Existing core
+  explicit mappings/export-new-directory rules apply. No direct DB access or bypass.
+
+### Import recipe
+
+1. Dataset create/open in the session image workspace (no manual internal-ID file needed).
+2. `inspect_coco` with the authorized original COCO path and image root. It returns
+   bounded external image/category IDs, exact canonical paths/names and dimensions.
+3. `index` the returned selected paths. Match returned entries by **input order**, not
+   basename; inspect ready status/current token/dimensions. Query classes; explicitly
+   select existing exact-name classes or create missing classes (returned category IDs).
+4. `import_coco` with image mappings `{external_id,image_id,content_version}` and category
+   mappings `{external_id,category_id}`. Preserve the original COCO. Import rereads it;
+   never reconstruct annotations from the inspection summary or write SQL. Inspect
+   per-image outcomes/issues/child submission IDs; do not equate partial with all imported.
+5. Query objects/history/conflicts or export selected IDs to a new destination. Conversion
+   and recorded work do not assert visual quality/review. Caps remain selected subsets,
+   not full-dataset ingestion. Long inference belongs in terminal workflows, not callbacks.
+
+Matching visible image refresh uses the Task7 completion/edit-epoch/save-owner guards;
+Agent updates cannot clear submitting/error/resolving Human drafts, change selection,
+focus or viewport. Conflict-only outcomes are signaled even without revision advance.
+Pending Human drafts remain in-memory only, not crash-durable. Actual native transport,
+backend registry and authorized multimodal model verification are distinct evidence levels.

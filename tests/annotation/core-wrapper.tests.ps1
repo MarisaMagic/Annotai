@@ -23,7 +23,7 @@ function Invoke-Wrapper([string[]]$Arguments) {
 }
 # Break caught: reporting missing GUI tests as a green test run.
 $gui = Invoke-Wrapper @('-Action','TestGui')
-if ($gui.Code -ne 0 -or $gui.Out -notmatch 'GUI interaction:' -or $gui.Out -notmatch 'GUI bridge:' -or $gui.Out -notmatch 'GUI recovery: 20/20 checks passed') { throw "FAIL: TestGui must execute real production GUI modules including async recovery (exit $($gui.Code)): $($gui.Out)$($gui.Err)" }
+if ($gui.Code -ne 0 -or $gui.Out -notmatch 'GUI interaction:' -or $gui.Out -notmatch 'GUI bridge:' -or $gui.Out -notmatch 'GUI recovery: 22/22 checks passed' -or $gui.Out -notmatch 'GUI tools: 8 checks passed, 0 failed') { throw "FAIL: TestGui must execute real production GUI modules including async recovery and Agent tools (exit $($gui.Code)): $($gui.Out)$($gui.Err)" }
 Write-Host 'PASS: TestGui executes current production GUI modules, not zero tests'
 # Break caught: ambient cwd or target-dir selecting a different core binary.
 $build = Invoke-Wrapper @('-Action','Build')

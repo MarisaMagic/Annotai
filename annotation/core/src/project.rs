@@ -21,6 +21,14 @@ pub struct ProjectInfo {
     pub schema_version: u32,
     pub revision: u64,
 }
+/// Canonical identities only; never opens or initializes project storage.
+pub fn resolve(location: ProjectLocation) -> Result<ProjectLocation, ProtocolError> {
+    let (root, management) = locations(&location)?;
+    Ok(ProjectLocation {
+        workspace_root: path_text(&root)?,
+        management_directory: Some(path_text(&management)?),
+    })
+}
 
 pub(crate) fn error(code: &str, message: &str) -> ProtocolError {
     ProtocolError {

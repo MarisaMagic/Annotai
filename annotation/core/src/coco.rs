@@ -87,6 +87,45 @@ pub struct ExportReport {
     pub annotations: usize,
     pub quality_verified: bool,
 }
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectRequest {
+    pub workspace_root: String,
+    pub management_directory: Option<String>,
+    pub path: String,
+    pub image_root: String,
+}
+/// A bounded read-only manifest. Original COCO bytes remain authoritative at import.
+pub fn inspect(request: InspectRequest, project_id: Option<&str>) -> Result<Value, ProtocolError> {
+    let initial = store::open(
+        &location(&request.workspace_root, &request.management_directory),
+        project_id,
+        false,
+    )?;
+    store::require_id(project_id)?;
+    let id = initial.info.project_id.clone();
+    let revision = initial.info.revision;
+    let root = PathBuf::from(&initial.info.workspace_root);
+    drop(initial);
+    let path = absolute(&root, &request.path)?;
+    let image_root = absolute(&root, &request.image_root)?;
+    if !image_root.is_dir() {
+        return Err(invalid_payload());
+    }
+    let bytes = read_file(&path)?;
+    let d: Dataset = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let unsupported = validate(&d, &image_root)?;
+    if d.categories.len() > 200 {
+        return Err(error(
+            "coco_limit_exceeded",
+            "COCO inspection limit: 200 categories; select a subset explicitly.",
+        ));
+    }
+    let images=d.images.iter().map(|i|Ok(json!({"external_id":i.id,"path":project::path_text(&child(&image_root,&i.file_name)?)?,"width":i.width,"height":i.height}))).collect::<Result<Vec<Value>,ProtocolError>>()?;
+    Ok(
+        json!({"project_id":id,"revision":revision,"source_path":project::path_text(&path)?,"source_digest":crate::images::digest(&[b"coco-bytes-v1",&bytes]),"image_root":project::path_text(&image_root)?,"images":images,"categories":d.categories.iter().map(|c|json!({"external_id":c.id,"name":c.name})).collect::<Vec<_>>(),"annotation_count":d.annotations.len(),"unsupported":unsupported}),
+    )
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Dataset {
