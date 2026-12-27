@@ -1,0 +1,523 @@
+use crate::categories::{self, ExternalId};
+use crate::geometry::BBox;
+use crate::project::{error, invalid_payload, ProjectLocation};
+use crate::protocol::ProtocolError;
+use crate::store::{self, db_error};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::Path;
+
+pub const MAX_OPERATIONS: usize = 200;
+/// Supplied by the trusted caller, never deserialized from model input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    Human,
+    Agent,
+    Import,
+}
+impl Actor {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+            Self::Import => "import",
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub external: Option<ExternalId>,
+    pub source_label: Option<String>,
+    pub model_score: Option<f64>,
+}
+impl Origin {
+    fn valid(&self) -> bool {
+        self.external.as_ref().is_none_or(ExternalId::valid)
+            && self
+                .source_label
+                .as_ref()
+                .is_none_or(|s| categories::text(s))
+            && self
+                .model_score
+                .is_none_or(|s| s.is_finite() && (0.0..=1.0).contains(&s))
+    }
+}
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ObjectRecord {
+    pub object_id: String,
+    pub image_id: String,
+    pub content_version: String,
+    pub category_id: String,
+    pub version: u64,
+    pub geometry_type: String,
+    pub bbox: BBox,
+    pub protected: bool,
+    pub origin: Origin,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Change {
+    Create {
+        category_id: String,
+        bbox: BBox,
+        origin: Option<Origin>,
+    },
+    Update {
+        object_id: String,
+        expected_version: u64,
+        category_id: String,
+        bbox: BBox,
+    },
+    Delete {
+        object_id: String,
+        expected_version: u64,
+    },
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeSet {
+    pub workspace_root: String,
+    pub management_directory: Option<String>,
+    pub image_id: String,
+    pub content_version: String,
+    pub operations: Vec<Change>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ObjectChange {
+    pub object_id: String,
+    pub version: u64,
+    pub deleted: bool,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ApplyIssue {
+    pub operation_index: usize,
+    pub code: String,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ApplyReport {
+    pub project_id: String,
+    pub revision: u64,
+    pub status: String,
+    pub changed: Vec<ObjectChange>,
+    pub issues: Vec<ApplyIssue>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListRequest {
+    pub workspace_root: String,
+    pub management_directory: Option<String>,
+    pub image_id: String,
+    pub content_version: String,
+    pub cursor: Option<String>,
+    pub limit: Option<u32>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ObjectPage {
+    pub project_id: String,
+    pub revision: u64,
+    pub image_id: String,
+    pub content_version: String,
+    pub objects: Vec<ObjectRecord>,
+    pub next_cursor: Option<String>,
+}
+
+struct Source {
+    path: String,
+    fingerprint: String,
+    width: u32,
+    height: u32,
+}
+type SourceRow = (String, Option<String>, String, Option<u32>, Option<u32>);
+fn source(store: &store::Store, image_id: &str, token: &str) -> Result<Source, ProtocolError> {
+    if !categories::text(image_id)
+        || token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(invalid_payload());
+    }
+    let row: Option<SourceRow> = store.connection.query_row("SELECT s.source_path,s.fingerprint,i.status,i.raw_width,i.raw_height FROM images i JOIN sources s ON s.source_id=i.source_id WHERE i.image_id=?1",[image_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(db_error)?;
+    let (path, fingerprint, status, w, h) =
+        row.ok_or_else(|| error("image_not_found", "Image does not exist."))?;
+    if fingerprint.as_deref() != Some(token) {
+        return Err(error(
+            "source_version_conflict",
+            "Image content version does not match the indexed source.",
+        ));
+    }
+    if status != "ready" || w.is_none() || h.is_none() {
+        return Err(error(
+            "image_unavailable",
+            "Image is not ready for raw-coordinate annotation.",
+        ));
+    }
+    Ok(Source {
+        path,
+        fingerprint: token.into(),
+        width: w.unwrap(),
+        height: h.unwrap(),
+    })
+}
+fn check_source(source: &Source) -> Result<(), ProtocolError> {
+    let bytes = crate::images::source_bytes(Path::new(&source.path)).map_err(|_| {
+        error(
+            "image_unavailable",
+            "Image source is missing or unreadable.",
+        )
+    })?;
+    if crate::images::digest(&[b"content-v1", &bytes]) != source.fingerprint {
+        return Err(error(
+            "source_changed",
+            "Image bytes changed; explicitly reindex before annotation.",
+        ));
+    }
+    Ok(())
+}
+pub(crate) fn object_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ObjectRecord> {
+    let origin: String = r.get(7)?;
+    let origin = serde_json::from_str(&origin).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(ObjectRecord {
+        object_id: r.get(0)?,
+        image_id: r.get(1)?,
+        content_version: r.get(2)?,
+        category_id: r.get(3)?,
+        version: r.get::<_, i64>(4)? as u64,
+        geometry_type: r.get(5)?,
+        protected: r.get(6)?,
+        origin,
+        bbox: BBox(r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?),
+    })
+}
+pub(crate) const OBJECT_SELECT: &str = "SELECT o.object_id,o.image_id,o.content_version,o.category_id,o.version,o.geometry_type,o.protected,o.origin_json,b.x,b.y,b.width,b.height FROM objects o JOIN box_geometries b ON b.object_id=o.object_id";
+fn load(c: &rusqlite::Connection, id: &str) -> Result<Option<ObjectRecord>, ProtocolError> {
+    c.query_row(
+        &format!("{OBJECT_SELECT} WHERE o.object_id=?1"),
+        [id],
+        object_row,
+    )
+    .optional()
+    .map_err(db_error)
+}
+
+pub fn list(request: ListRequest, project_id: Option<&str>) -> Result<ObjectPage, ProtocolError> {
+    let limit = categories::page_limit(request.limit)?;
+    let store = store::open(
+        &ProjectLocation {
+            workspace_root: request.workspace_root,
+            management_directory: request.management_directory,
+        },
+        project_id,
+        false,
+    )?;
+    store::require_id(project_id)?;
+    store::require_v2(&store)?;
+    let source = source(&store, &request.image_id, &request.content_version)?;
+    let prefix = format!(
+        "objects-v1:{}:{}:{}:",
+        store.info.project_id, request.image_id, request.content_version
+    );
+    let after = categories::after(request.cursor.as_deref(), &prefix)?;
+    if !after.is_empty() && !store.connection.query_row("SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1 AND image_id=?2 AND content_version=?3)",params![after,request.image_id,request.content_version],|r|r.get::<_,bool>(0)).map_err(db_error)? { return Err(invalid_payload()); }
+    let mut q = store.connection.prepare(&format!("{OBJECT_SELECT} WHERE o.image_id=?1 AND o.content_version=?2 AND o.object_id>?3 ORDER BY o.object_id LIMIT ?4")).map_err(db_error)?;
+    let mut objects = q
+        .query_map(
+            params![request.image_id, request.content_version, after, limit + 1],
+            object_row,
+        )
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    let more = objects.len() > limit as usize;
+    objects.truncate(limit as usize);
+    let next_cursor = if more {
+        objects.last().map(|o| format!("{prefix}{}", o.object_id))
+    } else {
+        None
+    };
+    drop(q);
+    let page = ObjectPage {
+        project_id: store.info.project_id,
+        revision: store.info.revision,
+        image_id: request.image_id,
+        content_version: request.content_version,
+        objects,
+        next_cursor,
+    };
+    drop(store.connection); // No reader lock while hashing source bytes.
+    check_source(&source)?;
+    Ok(page)
+}
+
+struct Planned {
+    before: Option<ObjectRecord>,
+    after: Option<ObjectRecord>,
+}
+fn plan(
+    store: &store::Store,
+    request: &ChangeSet,
+    source: &Source,
+    actor: Actor,
+) -> Result<(Vec<Planned>, Vec<ApplyIssue>, bool), ProtocolError> {
+    let mut planned = Vec::new();
+    let mut issues = Vec::new();
+    let mut seen = HashSet::new();
+    let mut mappings = HashSet::new();
+    let mut conflict = false;
+    for (i, op) in request.operations.iter().enumerate() {
+        let result = (|| -> Result<Option<Planned>, ProtocolError> {
+            let (category, bbox) = match op {
+                Change::Create {
+                    category_id, bbox, ..
+                }
+                | Change::Update {
+                    category_id, bbox, ..
+                } => (Some(category_id), Some(bbox)),
+                _ => (None, None),
+            };
+            if let Some(b) = bbox {
+                b.validate(source.width, source.height)?;
+            }
+            if let Some(category) = category {
+                if !store
+                    .connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM categories WHERE category_id=?1)",
+                        [category],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(db_error)?
+                {
+                    return Err(error(
+                        "category_not_found",
+                        "Category does not exist in this project.",
+                    ));
+                }
+            }
+            match op {
+                Change::Create {
+                    category_id,
+                    bbox,
+                    origin,
+                } => {
+                    let origin = origin.clone().unwrap_or(Origin {
+                        external: None,
+                        source_label: None,
+                        model_score: None,
+                    });
+                    if !origin.valid() {
+                        return Err(invalid_payload());
+                    }
+                    if let Some(e) = &origin.external {
+                        if !mappings.insert((e.namespace.clone(),e.id.clone())) || store.connection.query_row("SELECT EXISTS(SELECT 1 FROM objects WHERE image_id=?1 AND content_version=?2 AND external_namespace=?3 AND external_id=?4)",params![request.image_id,request.content_version,e.namespace,e.id],|r|r.get::<_,bool>(0)).map_err(db_error)? { return Err(error("external_id_conflict","External object mapping already exists.")); }
+                    }
+                    Ok(Some(Planned {
+                        before: None,
+                        after: Some(ObjectRecord {
+                            object_id: store::new_id(&store.connection)?,
+                            image_id: request.image_id.clone(),
+                            content_version: request.content_version.clone(),
+                            category_id: category_id.clone(),
+                            version: 1,
+                            geometry_type: "box".into(),
+                            bbox: *bbox,
+                            protected: actor == Actor::Human,
+                            origin,
+                        }),
+                    }))
+                }
+                Change::Update {
+                    object_id,
+                    expected_version,
+                    ..
+                }
+                | Change::Delete {
+                    object_id,
+                    expected_version,
+                } => {
+                    if !seen.insert(object_id) {
+                        return Err(error(
+                            "duplicate_object_operation",
+                            "One operation per existing object is allowed in a batch.",
+                        ));
+                    }
+                    let before = load(&store.connection, object_id)?
+                        .ok_or_else(|| error("object_not_found", "Object does not exist."))?;
+                    if before.image_id != request.image_id {
+                        return Err(error(
+                            "object_image_mismatch",
+                            "Object belongs to another image.",
+                        ));
+                    }
+                    if before.content_version != request.content_version {
+                        return Err(error(
+                            "object_source_conflict",
+                            "Object belongs to another source content version.",
+                        ));
+                    }
+                    if before.version != *expected_version {
+                        return Err(error("version_conflict", "Object version does not match."));
+                    }
+                    if before.version >= i64::MAX as u64 {
+                        return Err(error("version_exhausted", "Object version is exhausted."));
+                    }
+                    if before.protected && actor != Actor::Human {
+                        return Err(error(
+                            "protected_object",
+                            "Only a trusted human may modify a protected object.",
+                        ));
+                    }
+                    let after = match op {
+                        Change::Update {
+                            category_id, bbox, ..
+                        } => {
+                            if before.category_id == *category_id && before.bbox == *bbox {
+                                return Ok(None);
+                            }
+                            let mut after = before.clone();
+                            after.category_id = category_id.clone();
+                            after.bbox = *bbox;
+                            after.version = after
+                                .version
+                                .checked_add(1)
+                                .filter(|n| *n <= i64::MAX as u64)
+                                .ok_or_else(invalid_payload)?;
+                            after.protected |= actor == Actor::Human;
+                            Some(after)
+                        }
+                        _ => None,
+                    };
+                    Ok(Some(Planned {
+                        before: Some(before),
+                        after,
+                    }))
+                }
+            }
+        })();
+        match result {
+            Ok(Some(p)) => planned.push(p),
+            Ok(None) => {}
+            Err(e) if e.code == "storage_error" || e.code == "storage_busy" => return Err(e),
+            Err(e) => {
+                conflict |= matches!(
+                    e.code.as_str(),
+                    "version_conflict"
+                        | "protected_object"
+                        | "external_id_conflict"
+                        | "object_source_conflict"
+                );
+                issues.push(ApplyIssue {
+                    operation_index: i,
+                    code: e.code,
+                });
+            }
+        }
+    }
+    Ok((planned, issues, conflict))
+}
+
+/// Common per-image atomic entry for trusted GUI, agent and import callers.
+pub fn apply_changes(
+    request: ChangeSet,
+    project_id: Option<&str>,
+    actor: Actor,
+) -> Result<ApplyReport, ProtocolError> {
+    if request.operations.len() > MAX_OPERATIONS {
+        return Err(invalid_payload());
+    }
+    let store = store::open(
+        &ProjectLocation {
+            workspace_root: request.workspace_root.clone(),
+            management_directory: request.management_directory.clone(),
+        },
+        project_id,
+        true,
+    )?;
+    store::require_id(project_id)?;
+    store::require_v2(&store)?;
+    let source = source(&store, &request.image_id, &request.content_version)?;
+    check_source(&source)?;
+    let (planned, issues, conflict) = plan(&store, &request, &source, actor)?;
+    if !issues.is_empty() {
+        return Ok(ApplyReport {
+            project_id: store.info.project_id,
+            revision: store.info.revision,
+            status: if conflict { "conflict" } else { "rejected" }.into(),
+            changed: Vec::new(),
+            issues,
+        });
+    }
+    let revision = if planned.is_empty() {
+        store.info.revision
+    } else {
+        store::next_revision(&store)?
+    };
+    let c = &store.connection;
+    let mut changed = Vec::new();
+    for (ordinal, p) in planned.iter().enumerate() {
+        if let Some(after) = &p.after {
+            let e = after.origin.external.as_ref();
+            let origin = serde_json::to_string(&after.origin).map_err(|_| invalid_payload())?;
+            c.execute("INSERT INTO objects VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(object_id) DO UPDATE SET category_id=excluded.category_id,version=excluded.version,protected=excluded.protected",params![after.object_id,after.image_id,after.content_version,after.category_id,after.version as i64,after.geometry_type,after.protected,origin,e.map(|e|&e.namespace),e.map(|e|&e.id)]).map_err(db_error)?;
+            let BBox(x, y, w, h) = after.bbox;
+            c.execute("INSERT INTO box_geometries VALUES(?1,?2,?3,?4,?5) ON CONFLICT(object_id) DO UPDATE SET x=excluded.x,y=excluded.y,width=excluded.width,height=excluded.height",params![after.object_id,x,y,w,h]).map_err(db_error)?;
+            changed.push(ObjectChange {
+                object_id: after.object_id.clone(),
+                version: after.version,
+                deleted: false,
+            });
+        } else if let Some(before) = &p.before {
+            c.execute(
+                "DELETE FROM objects WHERE object_id=?1",
+                [&before.object_id],
+            )
+            .map_err(db_error)?;
+            changed.push(ObjectChange {
+                object_id: before.object_id.clone(),
+                version: before.version + 1,
+                deleted: true,
+            });
+        }
+        let id = &changed.last().expect("planned mutation").object_id;
+        let before = p
+            .before
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| invalid_payload())?;
+        let after = p
+            .after
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| invalid_payload())?;
+        c.execute(
+            "INSERT INTO annotation_history VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                revision as i64,
+                ordinal as i64,
+                request.image_id,
+                id,
+                actor.label(),
+                before,
+                after
+            ],
+        )
+        .map_err(db_error)?;
+    }
+    c.execute_batch("COMMIT").map_err(db_error)?;
+    Ok(ApplyReport {
+        project_id: store.info.project_id,
+        revision,
+        status: if changed.is_empty() {
+            "noop"
+        } else {
+            "changed"
+        }
+        .into(),
+        changed,
+        issues,
+    })
+}

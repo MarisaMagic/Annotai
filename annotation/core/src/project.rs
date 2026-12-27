@@ -3,7 +3,7 @@ use crate::store;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const MAX_PATH_BYTES: usize = 4096;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -127,4 +127,11 @@ pub fn open(
     expected_id: Option<&str>,
 ) -> Result<ProjectInfo, ProtocolError> {
     Ok(store::open(&location, expected_id, false)?.info)
+}
+
+pub fn upgrade(
+    location: ProjectLocation,
+    expected_id: Option<&str>,
+) -> Result<ProjectInfo, ProtocolError> {
+    store::upgrade(&location, expected_id)
 }

@@ -43,6 +43,8 @@ pub struct ImageRecord {
     pub coordinate_basis: String,
     pub status: String,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub content_version: Option<String>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct IndexResult {
@@ -58,7 +60,7 @@ pub struct ImagePage {
     pub next_cursor: Option<String>,
 }
 
-fn digest(parts: &[&[u8]]) -> String {
+pub(crate) fn digest(parts: &[&[u8]]) -> String {
     let mut h = Sha256::new();
     for part in parts {
         h.update((part.len() as u64).to_le_bytes());
@@ -66,7 +68,7 @@ fn digest(parts: &[&[u8]]) -> String {
     }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
-fn source_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn source_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
     if std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file()) {
         return Err("source_not_file");
     }
@@ -170,6 +172,7 @@ pub fn index(
         management_directory: request.management_directory,
     };
     let store = store::open(&location, project_id, true)?;
+    store::require_v2(&store)?;
     if project_id.is_none() {
         return Err(error(
             "project_id_required",
@@ -224,6 +227,7 @@ pub fn index(
             coordinate_basis: "raw_pixels".into(),
             status: "ready".into(),
             reason: None,
+            content_version: None,
         };
         let fingerprint = match source_bytes(Path::new(&record.source_path)) {
             Ok(bytes) => {
@@ -237,6 +241,7 @@ pub fn index(
                 None
             }
         };
+        record.content_version = fingerprint.clone();
         tx.execute("INSERT INTO sources(source_id,project_id,source_path,fingerprint) VALUES(?1,?2,?3,?4) ON CONFLICT(source_id) DO UPDATE SET fingerprint=excluded.fingerprint",params![record.source_id,store.info.project_id,record.source_path,fingerprint]).map_err(db_error)?;
         tx.execute("INSERT INTO images(image_id,source_id,raw_width,raw_height,orientation,status,reason) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(image_id) DO UPDATE SET raw_width=excluded.raw_width,raw_height=excluded.raw_height,orientation=excluded.orientation,status=excluded.status,reason=excluded.reason",params![record.image_id,record.source_id,record.raw_width,record.raw_height,record.orientation,record.status,record.reason]).map_err(db_error)?;
         entries.push(record);
@@ -328,6 +333,7 @@ fn materialize_page(
                     coordinate_basis: "raw_pixels".into(),
                     status: r.get(6)?,
                     reason: r.get(7)?,
+                    content_version: r.get(8)?,
                 },
                 r.get::<_, Option<String>>(8)?,
             ))

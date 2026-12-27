@@ -123,7 +123,16 @@ pub fn execute(request: Request) -> Response {
             })),
             error: None,
         },
-        "project.create" | "project.open" | "images.index" | "images.list" => {
+        "project.create"
+        | "project.open"
+        | "project.upgrade"
+        | "images.index"
+        | "images.list"
+        | "categories.list"
+        | "categories.apply"
+        | "annotations.list"
+        | "annotations.apply"
+        | "annotations.apply_file" => {
             let result = match request.operation.as_str() {
                 "project.create" => serde_json::from_value(request.payload)
                     .map_err(|_| crate::project::invalid_payload())
@@ -137,6 +146,36 @@ pub fn execute(request: Request) -> Response {
                     .map_err(|_| crate::project::invalid_payload())
                     .and_then(|p| crate::images::index(p, request.project_id.as_deref()))
                     .map(|v| serde_json::to_value(v).expect("serializable index")),
+                "project.upgrade" => typed(request.payload, |p| {
+                    crate::project::upgrade(p, request.project_id.as_deref())
+                }),
+                "categories.list" => typed(request.payload, |p| {
+                    crate::categories::list(p, request.project_id.as_deref())
+                }),
+                "categories.apply" => typed(request.payload, |p| {
+                    crate::categories::apply(
+                        p,
+                        request.project_id.as_deref(),
+                        crate::annotations::Actor::Agent,
+                    )
+                }),
+                "annotations.apply_file" => typed(request.payload, |p| {
+                    crate::annotation_files::apply_file(
+                        p,
+                        request.project_id.as_deref(),
+                        crate::annotations::Actor::Agent,
+                    )
+                }),
+                "annotations.list" => typed(request.payload, |p| {
+                    crate::annotations::list(p, request.project_id.as_deref())
+                }),
+                "annotations.apply" => typed(request.payload, |p| {
+                    crate::annotations::apply_changes(
+                        p,
+                        request.project_id.as_deref(),
+                        crate::annotations::Actor::Agent,
+                    )
+                }),
                 _ => serde_json::from_value(request.payload)
                     .map_err(|_| crate::project::invalid_payload())
                     .and_then(|p| crate::images::list(p, request.project_id.as_deref()))
@@ -161,6 +200,16 @@ pub fn execute(request: Request) -> Response {
         }
         _ => Response::failure(id, "unknown_operation", "Operation is not supported."),
     }
+}
+
+fn typed<P: serde::de::DeserializeOwned, R: Serialize>(
+    payload: Value,
+    operation: impl FnOnce(P) -> Result<R, ProtocolError>,
+) -> Result<Value, ProtocolError> {
+    serde_json::from_value(payload)
+        .map_err(|_| crate::project::invalid_payload())
+        .and_then(operation)
+        .and_then(|v| serde_json::to_value(v).map_err(|_| crate::project::invalid_payload()))
 }
 
 /// Read at most the ingress limit plus one sentinel byte; reject incomplete or

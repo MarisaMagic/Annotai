@@ -63,7 +63,7 @@ fn validate(
     let app: i64 = c
         .query_row("PRAGMA application_id", [], |r| r.get(0))
         .map_err(invalid_schema)?;
-    if version != i64::from(SCHEMA_VERSION) || app != APPLICATION_ID {
+    if !(1..=i64::from(SCHEMA_VERSION)).contains(&version) || app != APPLICATION_ID {
         return Err(error(
             "invalid_project",
             "Project storage is malformed or not an Annotai project.",
@@ -90,6 +90,11 @@ fn validate(
     template
         .execute_batch(include_str!("../migrations/001_initial.sql"))
         .map_err(db_error)?;
+    if version == 2 {
+        template
+            .execute_batch(include_str!("../migrations/002_annotations.sql"))
+            .map_err(db_error)?;
+    }
     if schema(c)? != schema(&template)? {
         return Err(error(
             "invalid_project",
@@ -145,7 +150,7 @@ fn validate(
         project_id: id,
         workspace_root: saved_root,
         management_directory: path_text(management)?,
-        schema_version: SCHEMA_VERSION,
+        schema_version: version as u32,
         revision: revision as u64,
     })
 }
@@ -238,7 +243,139 @@ pub(crate) fn create(
         .map_err(db_error)?;
     tx.execute_batch(include_str!("../migrations/001_initial.sql"))
         .map_err(db_error)?;
+    migrate_v2(&tx)?;
     tx.execute("INSERT INTO project(singleton,project_id,workspace_root,revision) VALUES(1,lower(hex(randomblob(16))),?1,0)",[path_text(&root)?]).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
     validate(&connection, &root, &management, None)
+}
+
+pub(crate) fn require_v2(store: &Store) -> Result<(), ProtocolError> {
+    if store.info.schema_version < 2 {
+        return Err(error(
+            "upgrade_required",
+            "Explicit project.upgrade is required for this operation.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_id(id: Option<&str>) -> Result<(), ProtocolError> {
+    if id.is_none() {
+        return Err(error(
+            "project_id_required",
+            "This operation requires a project ID.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn upgrade(
+    location: &ProjectLocation,
+    expected_id: Option<&str>,
+) -> Result<ProjectInfo, ProtocolError> {
+    require_id(expected_id)?;
+    let store = open(location, expected_id, true)?;
+    if store.info.schema_version == 2 {
+        return Ok(store.info);
+    }
+    migrate_v2(&store.connection)?;
+    let (root, management) = project::locations(location)?;
+    let info = validate(&store.connection, &root, &management, expected_id)?;
+    store.connection.execute_batch("COMMIT").map_err(db_error)?;
+    Ok(info)
+}
+
+pub(crate) fn next_revision(store: &Store) -> Result<u64, ProtocolError> {
+    let next = store
+        .info
+        .revision
+        .checked_add(1)
+        .filter(|n| *n <= i64::MAX as u64)
+        .ok_or_else(|| error("storage_error", "Project revision is exhausted."))?;
+    store
+        .connection
+        .execute(
+            "UPDATE project SET revision=?1 WHERE singleton=1",
+            [next as i64],
+        )
+        .map_err(db_error)?;
+    Ok(next)
+}
+
+pub(crate) fn new_id(c: &Connection) -> Result<String, ProtocolError> {
+    c.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))
+        .map_err(db_error)
+}
+
+fn migrate_v2(c: &Connection) -> Result<(), ProtocolError> {
+    // Caller owns the immediate transaction; any failure must roll it back.
+    c.execute_batch(include_str!("../migrations/002_annotations.sql"))
+        .map_err(db_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn migration_disk_full_rolls_back_schema_and_preserves_v1_rows() {
+        let path = std::env::temp_dir().join(format!(
+            "annotai-migration-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(include_str!("../migrations/001_initial.sql"))
+            .unwrap();
+        c.execute(
+            "INSERT INTO project VALUES(1,'0123456789abcdef0123456789abcdef','root',17)",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO sources VALUES('source','0123456789abcdef0123456789abcdef','original','fingerprint')",[]).unwrap();
+        c.execute(
+            "INSERT INTO images VALUES('image','source',10,8,1,'ready',NULL)",
+            [],
+        )
+        .unwrap();
+        let original_schema = schema(&c).unwrap();
+        let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA max_page_count={}; BEGIN IMMEDIATE",
+            pages + 2
+        ))
+        .unwrap();
+        assert_eq!(migrate_v2(&c).unwrap_err().code, "storage_error");
+        drop(c);
+        let c = Connection::open(&path).unwrap();
+        assert_eq!(schema(&c).unwrap(), original_schema);
+        assert_eq!(
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            c.query_row("SELECT revision FROM project", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            17
+        );
+        assert_eq!(
+            c.query_row(
+                "SELECT fingerprint FROM sources WHERE source_id='source'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "fingerprint"
+        );
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM images", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(c);
+        std::fs::remove_file(path).unwrap();
+    }
 }
