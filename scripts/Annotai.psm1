@@ -68,12 +68,21 @@ function Get-AnnotaiCli {
 }
 
 function Get-AnnotaiDesktopArguments {
-    param([Parameter(Mandatory)][string]$Server)
+    param([Parameter(Mandatory)][string]$Server, [string]$Root, [switch]$Annotation)
     $uri = $null
     if (-not [Uri]::TryCreate($Server, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'http' -or $uri.Host -ne '127.0.0.1' -or $uri.Port -in @(80,4096,28894,49374) -or $uri.AbsolutePath -ne '/' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment) {
         throw 'Annotai requires an explicit private http://127.0.0.1:<port> endpoint, not an official/default service port.'
     }
-    return @('--live','--server',$Server,'--no-local-server')
+    $arguments = @('--live','--server',$Server,'--no-local-server')
+    if ($Annotation) {
+        if (-not $Root) { throw 'Annotation plugin root is missing.' }
+        $plugin = [IO.Path]::GetFullPath((Join-Path $Root 'annotation\gui'))
+        foreach ($file in @('plugin.toml','init.js','panel.js','viewport.js','locales/en.json','locales/zh-CN.json')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $plugin $file) -PathType Leaf)) { throw "Annotation plugin is missing $file at $plugin." }
+        }
+        $arguments += @('--plugin-dir', $plugin)
+    }
+    return $arguments
 }
 
 function ConvertTo-AnnotaiCommandLine {

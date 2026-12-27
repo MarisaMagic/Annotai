@@ -1,0 +1,7 @@
+id = "annotai"
+name = "Annotai annotation probe"
+version = "0.1.0"
+contract = "1.22"
+description = "Opt-in, read-only native annotation viewport feasibility probe"
+entry = "init.js"
+capabilities = []

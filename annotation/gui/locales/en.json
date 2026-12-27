@@ -1,0 +1,13 @@
+{
+  "title": "Annotation · probe",
+  "description": "Read-only native image and geometry feasibility probe",
+  "openPanel": "Annotation: Open probe panel",
+  "choose": "Open workspace image",
+  "fit": "Fit",
+  "warning": "PROBE ONLY — synthetic boxes, not inference or saved annotations",
+  "empty": "Open an image inside the active local workspace. Nothing is uploaded.",
+  "unavailable": "Image unavailable: use an image inside the active local workspace.",
+  "image": "Workspace image (probe)",
+  "help": "Drag to pan · wheel to zoom · focus canvas: arrows pan, Home fits · Tab leaves controls",
+  "limits": "Probe budget: 2048 ops / 16384 complexity · local read ≤32 MiB · decoded side ≤4096 · coordinates are decoded pixels, not an orientation guarantee · MCP ≤30 s"
+}
