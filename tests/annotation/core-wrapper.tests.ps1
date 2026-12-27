@@ -11,8 +11,15 @@ function Invoke-Wrapper([string[]]$Arguments) {
     $process = [Diagnostics.Process]::Start($info)
     $stdout = $process.StandardOutput.ReadToEndAsync()
     $stderr = $process.StandardError.ReadToEndAsync()
-    $process.WaitForExit()
-    return @{ Code = $process.ExitCode; Out = $stdout.Result; Err = $stderr.Result }
+    try {
+        if (-not $process.WaitForExit(600000)) {
+            $process.Kill($true)
+            if (-not $process.WaitForExit(10000)) { throw 'Timed-out wrapper could not be reaped.' }
+            throw 'Wrapper test exceeded 10-minute deadline; child tree killed and reaped.'
+        }
+        if (-not $stdout.Wait(10000) -or -not $stderr.Wait(10000)) { throw 'Wrapper test output did not close within 10 seconds.' }
+        return @{ Code = $process.ExitCode; Out = $stdout.Result; Err = $stderr.Result }
+    } finally { $process.Dispose() }
 }
 # Break caught: reporting missing GUI tests as a green test run.
 $gui = Invoke-Wrapper @('-Action','TestGui')
@@ -27,3 +34,7 @@ Write-Host 'PASS: Build from unrelated cwd reports the fixed private binary'
 $tests = Invoke-Wrapper @('-Action','Test','-TestName','protocol')
 if ($tests.Code -ne 0 -or $tests.Out -notmatch 'test result: ok' -or $tests.Out -notmatch 'binary_enforces_exact_one_mib') { throw "FAIL: focused Test action failed: $($tests.Out)$($tests.Err)" }
 Write-Host 'PASS: Test executes the real protocol integration tests'
+# Break caught: storage/image behavior works in-process but not through the fixed executable.
+$projects = Invoke-Wrapper @('-Action','Test','-TestName','project')
+if ($projects.Code -ne 0 -or $projects.Out -notmatch 'test result: ok' -or $projects.Out -notmatch 'executable_persists_across_real_children') { throw "FAIL: project Test action failed: $($projects.Out)$($projects.Err)" }
+Write-Host 'PASS: Test executes real project/image integration tests and persisted executable calls'

@@ -98,7 +98,7 @@ impl<'de> Deserialize<'de> for Envelope {
     }
 }
 
-/// Dispatch a typed request without initializing storage or other runtime state.
+/// Validate the envelope, then dispatch an operation with its typed payload.
 /// Byte-level ingress limits are enforced by `read_request`, not this typed API.
 pub fn execute(request: Request) -> Response {
     if !valid_request_id(&request.request_id) {
@@ -123,6 +123,42 @@ pub fn execute(request: Request) -> Response {
             })),
             error: None,
         },
+        "project.create" | "project.open" | "images.index" | "images.list" => {
+            let result = match request.operation.as_str() {
+                "project.create" => serde_json::from_value(request.payload)
+                    .map_err(|_| crate::project::invalid_payload())
+                    .and_then(|p| crate::project::create(p, request.project_id.as_deref()))
+                    .map(|v| serde_json::to_value(v).expect("serializable project")),
+                "project.open" => serde_json::from_value(request.payload)
+                    .map_err(|_| crate::project::invalid_payload())
+                    .and_then(|p| crate::project::open(p, request.project_id.as_deref()))
+                    .map(|v| serde_json::to_value(v).expect("serializable project")),
+                "images.index" => serde_json::from_value(request.payload)
+                    .map_err(|_| crate::project::invalid_payload())
+                    .and_then(|p| crate::images::index(p, request.project_id.as_deref()))
+                    .map(|v| serde_json::to_value(v).expect("serializable index")),
+                _ => serde_json::from_value(request.payload)
+                    .map_err(|_| crate::project::invalid_payload())
+                    .and_then(|p| crate::images::list(p, request.project_id.as_deref()))
+                    .map(|v| serde_json::to_value(v).expect("serializable page")),
+            };
+            match result {
+                Ok(value) => Response {
+                    version: PROTOCOL_VERSION,
+                    request_id: id,
+                    ok: true,
+                    result: Some(value),
+                    error: None,
+                },
+                Err(error) => Response {
+                    version: PROTOCOL_VERSION,
+                    request_id: id,
+                    ok: false,
+                    result: None,
+                    error: Some(error),
+                },
+            }
+        }
         _ => Response::failure(id, "unknown_operation", "Operation is not supported."),
     }
 }

@@ -1,7 +1,22 @@
 use annotai_core::{execute, Request, Response};
 use serde_json::{json, Value};
-use std::io::Write;
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
+mod common;
+
+#[test]
+fn test_deadline_kills_and_reaps_a_child_waiting_for_stdin() {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_annotai-core"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let timed_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        common::wait(&mut child, std::time::Duration::from_millis(100))
+    }));
+    assert!(timed_out.is_err());
+    assert!(child.try_wait().unwrap().is_some());
+}
 
 fn request() -> Request {
     Request {
@@ -22,26 +37,7 @@ fn run(input: &[u8]) -> (Output, Value) {
 }
 
 fn run_in(input: &[u8], cwd: Option<&std::path::Path>) -> (Output, Value) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_annotai-core"));
-    if let Some(cwd) = cwd {
-        command
-            .current_dir(cwd)
-            .env("OPENCODE_DB", cwd.join("must-not-exist.db"));
-    }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    // Write concurrently: a bounded reader may close before consuming an oversized stream.
-    let bytes = input.to_vec();
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(&bytes);
-    });
-    let output = child.wait_with_output().unwrap();
-    writer.join().unwrap();
+    let output = common::run(input, cwd);
     assert_eq!(
         output.stdout.last(),
         Some(&b'\n'),
