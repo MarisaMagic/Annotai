@@ -1,38 +1,28 @@
 const plugin = require('@opencode/plugin');
-const viewport = require('./viewport');
-
-module.exports = plugin.defineWindow((ctx) => {
-    const env = {
-        Images: ctx.GetService('Images'),
-        Dialog: ctx.GetService('Dialog'), Layout: ctx.GetService('Layout'), I18n: ctx.GetService('I18n'),
-        changed: ctx.CreateSignal(),
-        state: { phase: 'empty', density: 32, gesture: { phase: 'idle' }, transform: { mode: 'fit' }, pointer: null, key: '' },
-    };
-    ctx.AddPanel({
-        id: 'main', title: env.I18n.T('title'), description: env.I18n.T('description'),
-        icon: 'photo', width: 720, pane: 'side',
-        render: (view, props) => require('./panel').render(env, view, props),
-    });
-    ctx.AddCommand({
-        id: 'open', title: env.I18n.T('openPanel'), requiresSession: true,
-        run: () => env.Layout.OpenPanel('main'),
-    });
-    ctx.AddMcpTool({
-        name: 'probe', description: 'Read-only Annotai native viewport feasibility status. No image bytes, file access, inference, or annotation writes. All displayed boxes are synthetic probes.',
-        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-        call() {
-            const state = env.state;
-            const image = state.phase === 'image' ? env.Images.State(state.image) : null;
-            const readout = viewport.readout(state, image || { status: 'empty' }, env.bounds);
-            return {
-                kind: 'probe', readOnly: true, phase: state.phase,
-                image,
-                geometry: readout.geometry,
-                pointer: readout.pointer, lastKey: state.key, transform: readout.transform,
-                limits: { canvasOperations: 2048, canvasComplexity: 16384, imageReadBytes: 33554432, decodedMaxSide: 4096, mcpTimeoutSeconds: 30 },
-            };
-        },
-    });
-    ctx.FocusChanged.Connect(() => { env.state.gesture = { phase: 'idle' }; });
-    ctx.Disposing.Connect(() => { if (env.state.phase === 'image') env.Images.Release(env.state.image); });
+const model = require('./project_state');
+module.exports = plugin.defineWindow(ctx => {
+    const sessions = new Map();
+    function create() {
+    const env = { Images:ctx.GetService('Images'),Dialog:ctx.GetService('Dialog'),Layout:ctx.GetService('Layout'),I18n:ctx.GetService('I18n'),Workspace:ctx.GetService('Workspace'),Composer:ctx.GetService('Composer'),changed:ctx.CreateSignal(),state:model.initial() };
+    env.bridge = require('./bridge').create(ctx.GetService('Process'),ctx.GetService('App').Arg('annotai-core'));
+    env.selected = require('./gallery').cache(16*1024*1024,handle=>env.Images.Release(handle));
+    env.thumbnails = require('./gallery').cache(1024*1024,handle=>env.Images.Release(handle));
+    env.actions = require('./actions').create(env);
+    return env;
+    }
+    ctx.AddPanel({id:'main',title:'Annotations',description:'Persistent raw-coordinate box editor — no model required',icon:'photo',width:800,pane:'side',render:(view,props)=>{
+        const key=ctx.GetService('Servers').Current()+'|'+props.sessionId+'|'+props.directory;
+        if (!sessions.has(key)) {
+            if (sessions.size >= 3) {
+                const candidate=Array.from(sessions.entries()).find(entry=>!['submitting','error'].includes(entry[1].state.save.phase));
+                if (!candidate) return require('@opencode/ui').text('Three editor sessions have pending saves. Resolve one before opening another.');
+                candidate[1].state.generation++; candidate[1].state.lifecycle='disposed'; candidate[1].selected.clear(); candidate[1].thumbnails.clear(); sessions.delete(candidate[0]);
+            }
+            sessions.set(key,create());
+        }
+        return require('./panel').render(sessions.get(key),view,props);
+    }});
+    ctx.AddCommand({id:'open',title:'Annotation: Open box editor',requiresSession:true,run:()=>ctx.GetService('Layout').OpenPanel('main')});
+    ctx.FocusChanged.Connect(focused=>{if(!focused)for(const env of sessions.values())if(!['submitting','error'].includes(env.state.interaction.phase)){env.state.interaction={phase:'idle'};env.changed.Fire();}});
+    ctx.Disposing.Connect(()=>{for(const env of sessions.values()){env.state.generation++;env.state.lifecycle='disposed';env.selected.clear();env.thumbnails.clear();}sessions.clear();});
 });

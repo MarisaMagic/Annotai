@@ -23,8 +23,8 @@ function Invoke-Wrapper([string[]]$Arguments) {
 }
 # Break caught: reporting missing GUI tests as a green test run.
 $gui = Invoke-Wrapper @('-Action','TestGui')
-if ($gui.Code -ne 2 -or "$($gui.Out)$($gui.Err)" -notmatch 'not available') { throw "FAIL: TestGui must explicitly report unavailable (exit $($gui.Code)): $($gui.Out)$($gui.Err)" }
-Write-Host 'PASS: TestGui is explicitly unavailable, not silently green'
+if ($gui.Code -ne 0 -or $gui.Out -notmatch 'GUI interaction:' -or $gui.Out -notmatch 'GUI bridge:') { throw "FAIL: TestGui must execute real production GUI modules (exit $($gui.Code)): $($gui.Out)$($gui.Err)" }
+Write-Host 'PASS: TestGui executes current production GUI modules, not zero tests'
 # Break caught: ambient cwd or target-dir selecting a different core binary.
 $build = Invoke-Wrapper @('-Action','Build')
 $binary = Join-Path $root '.runtime\annotation-core\target\debug\annotai-core.exe'

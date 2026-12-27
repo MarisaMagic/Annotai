@@ -128,10 +128,10 @@ pub struct ObjectPage {
 }
 
 pub(crate) struct Source {
-    path: String,
-    fingerprint: String,
-    width: u32,
-    height: u32,
+    pub(crate) path: String,
+    pub(crate) fingerprint: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 type SourceRow = (String, Option<String>, String, Option<u32>, Option<u32>);
 pub(crate) fn source(

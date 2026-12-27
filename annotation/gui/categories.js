@@ -1,0 +1,17 @@
+exports.edit = async function (env, rename) {
+    const state = env.state;
+    if (state.project.phase !== 'ready') return;
+    const info = state.project.info; const generation = state.generation;
+    const selected = state.categories.find(c => c.category_id === state.category);
+    if (rename && !selected) return;
+    const name = await env.Dialog.PromptAsync({ title: rename ? 'Rename selected category' : 'Create category (no dataset defaults)', initial: rename ? selected.name : '' });
+    if (!name || generation !== env.state.generation) return;
+    const operation = rename ? { op:'rename',category_id:selected.category_id,expected_version:selected.version,name } : { op:'create',name };
+    try {
+        const result = await env.bridge.call('categories.apply',{workspace_root:info.workspace_root,management_directory:info.management_directory,operations:[operation]},info.project_id);
+        if (generation !== env.state.generation) return;
+        await env.actions.categories();
+        if (!rename && result.changed[0]) state.category = result.changed[0].category_id;
+    } catch (error) { if (generation === env.state.generation) state.message = String(error.message); }
+    env.changed.Fire();
+};

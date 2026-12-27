@@ -1,7 +1,7 @@
 id = "annotai"
-name = "Annotai annotation probe"
+name = "Annotai box editor"
 version = "0.1.0"
 contract = "1.22"
-description = "Opt-in, read-only native annotation viewport feasibility probe"
+description = "Opt-in persistent source-coordinate box editor"
 entry = "init.js"
-capabilities = []
+capabilities = ["process"]

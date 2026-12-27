@@ -133,6 +133,7 @@ pub fn execute_with_actor(request: Request, actor: crate::annotations::Actor) ->
         | "project.upgrade"
         | "images.index"
         | "images.list"
+        | "images.preview"
         | "categories.list"
         | "categories.apply"
         | "annotations.list"
@@ -145,6 +146,9 @@ pub fn execute_with_actor(request: Request, actor: crate::annotations::Actor) ->
         | "coco.import"
         | "coco.export" => {
             let result = match request.operation.as_str() {
+                "images.preview" => typed(request.payload, |p| {
+                    crate::preview::preview(p, request.project_id.as_deref())
+                }),
                 "coco.import" => typed(request.payload, |p| {
                     crate::coco::import(p, request.project_id.as_deref())
                 }),

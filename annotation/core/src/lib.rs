@@ -10,4 +10,5 @@ pub mod coco;
 mod coco_export;
 pub mod geometry;
 pub mod history;
+pub mod preview;
 pub mod protection;

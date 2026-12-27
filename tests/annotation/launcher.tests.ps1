@@ -19,14 +19,20 @@ try {
     # Break caught: arbitrary ambient plugin path overrides the trusted repository plugin.
     $plugin = Join-Path $root 'annotation/gui'
     New-Item -ItemType Directory -Force -Path $plugin | Out-Null
-    foreach ($file in @('plugin.toml','init.js','panel.js','viewport.js','locales/en.json','locales/zh-CN.json')) {
+    foreach ($file in @('plugin.toml','init.js','panel.js','viewport.js','canvas.js','interaction.js','gallery.js','categories.js','bridge.js','project_state.js','actions.js','locales/en.json','locales/zh-CN.json')) {
         $path = Join-Path $plugin $file
         New-Item -ItemType Directory -Force -Path (Split-Path $path -Parent) | Out-Null
         [IO.File]::WriteAllText($path, 'fixture')
     }
     $enabled = @()
+    $core = Join-Path $root '.runtime/annotation-core/target/debug/annotai-core.exe'
+    $missingCore = $false
+    try { Get-AnnotaiDesktopArguments -Server 'http://127.0.0.1:28994' -Root $root -Annotation | Out-Null } catch { $missingCore = $_.Exception.Message -like '*Annotation core*missing*' }
+    Check $missingCore 'production annotation refuses missing fixed core before backend startup'
+    New-Item -ItemType Directory -Force -Path (Split-Path $core -Parent) | Out-Null
+    [IO.File]::WriteAllText($core, 'fixture')
     try { $enabled = @(Get-AnnotaiDesktopArguments -Server 'http://127.0.0.1:28994' -Root $root -Annotation) } catch { Write-Host $_.Exception.Message }
-    Check (($enabled -join '|') -eq ($plain -join '|') + '|--plugin-dir|' + [IO.Path]::GetFullPath($plugin)) 'opt-in adds only the fixed absolute plugin directory after original server arguments'
+    Check (($enabled -join '|') -eq ($plain -join '|') + '|--plugin-dir|' + [IO.Path]::GetFullPath($plugin) + '|--annotai-core|' + [IO.Path]::GetFullPath($core)) 'opt-in adds fixed absolute plugin and core paths after original server arguments'
     $private = New-AnnotaiEnvironment -Root $root -Inherited @{ PATH=$env:PATH; SystemRoot=$env:SystemRoot; ANNOTAI_PLUGIN_DIR='C:\untrusted'; RUNE_PLUGIN_DIR='C:\untrusted'; OPENCODE_PLUGIN_DIR='C:\untrusted'; OPENCODE_CONFIG_CONTENT='{"plugins":["untrusted"]}' }
     Check (-not $private.ContainsKey('ANNOTAI_PLUGIN_DIR') -and -not $private.ContainsKey('RUNE_PLUGIN_DIR') -and -not $private.ContainsKey('OPENCODE_PLUGIN_DIR') -and -not $private.ContainsKey('OPENCODE_CONFIG_CONTENT')) 'ambient plugin and inline configuration overrides are not inherited'
     Remove-Item -LiteralPath (Join-Path $plugin 'panel.js')
