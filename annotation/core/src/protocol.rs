@@ -1,0 +1,190 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io::Read;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_REQUEST_BYTES: usize = 1_048_576;
+pub const MAX_REQUEST_ID_BYTES: usize = 128;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub version: u32,
+    pub request_id: String,
+    pub operation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub payload: Value,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Response {
+    pub version: u32,
+    pub request_id: Option<String>,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ProtocolError>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProtocolError {
+    pub code: String,
+    pub message: String,
+}
+
+impl Response {
+    fn failure(request_id: Option<String>, code: &str, message: &str) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            request_id,
+            ok: false,
+            result: None,
+            error: Some(ProtocolError {
+                code: code.into(),
+                message: message.into(),
+            }),
+        }
+    }
+}
+
+fn valid_request_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= MAX_REQUEST_ID_BYTES && !id.chars().any(char::is_control)
+}
+
+fn invalid_id() -> Response {
+    Response::failure(None, "invalid_request_id", "Request ID must be nonempty, contain no control characters, and fit within 128 UTF-8 bytes.")
+}
+
+// Preserve top-level duplicate information instead of letting Value's map
+// overwrite an ambiguous request identity before validation.
+struct Envelope {
+    fields: serde_json::Map<String, Value>,
+    duplicate: bool,
+    duplicate_id: bool,
+}
+
+impl<'de> Deserialize<'de> for Envelope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EnvelopeVisitor;
+        impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
+            type Value = Envelope;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a protocol object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Envelope, A::Error> {
+                let mut envelope = Envelope {
+                    fields: serde_json::Map::new(),
+                    duplicate: false,
+                    duplicate_id: false,
+                };
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    if envelope.fields.contains_key(&key) {
+                        envelope.duplicate = true;
+                        envelope.duplicate_id |= key == "request_id";
+                    }
+                    envelope.fields.insert(key, value);
+                }
+                Ok(envelope)
+            }
+        }
+        deserializer.deserialize_map(EnvelopeVisitor)
+    }
+}
+
+/// Dispatch a typed request without initializing storage or other runtime state.
+/// Byte-level ingress limits are enforced by `read_request`, not this typed API.
+pub fn execute(request: Request) -> Response {
+    if !valid_request_id(&request.request_id) {
+        return invalid_id();
+    }
+    let id = Some(request.request_id);
+    if request.version != PROTOCOL_VERSION {
+        return Response::failure(
+            id,
+            "unsupported_version",
+            "Only protocol version 1 is supported.",
+        );
+    }
+    match request.operation.as_str() {
+        "system.info" => Response {
+            version: PROTOCOL_VERSION,
+            request_id: id,
+            ok: true,
+            result: Some(serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "package_version": env!("CARGO_PKG_VERSION"),
+            })),
+            error: None,
+        },
+        _ => Response::failure(id, "unknown_operation", "Operation is not supported."),
+    }
+}
+
+/// Read at most the ingress limit plus one sentinel byte; reject incomplete or
+/// trailing JSON rather than accepting a valid prefix. Never include input in errors.
+pub fn read_request(input: impl Read) -> Result<Request, Response> {
+    let mut bytes = Vec::new();
+    input
+        .take((MAX_REQUEST_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Response::failure(None, "input_io_error", "Unable to read request."))?;
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err(Response::failure(
+            None,
+            "request_too_large",
+            "Request exceeds the 1 MiB ingress limit.",
+        ));
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        Response::failure(
+            None,
+            "invalid_json",
+            "Request must be one complete, finite JSON value within the nesting limit.",
+        )
+    })?;
+    if !value.is_object() {
+        return Err(Response::failure(
+            None,
+            "invalid_request",
+            "Request must be a protocol object.",
+        ));
+    }
+    let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| {
+        Response::failure(
+            None,
+            "invalid_request",
+            "Request must be a protocol object.",
+        )
+    })?;
+    if envelope.duplicate_id {
+        return Err(invalid_id());
+    }
+    let object = &envelope.fields;
+    let id = object
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|id| valid_request_id(id))
+        .ok_or_else(invalid_id)?
+        .to_owned();
+    if envelope.duplicate || !object.contains_key("payload") {
+        return Err(Response::failure(
+            Some(id),
+            "invalid_request",
+            "Request fields do not match the protocol schema.",
+        ));
+    }
+    serde_json::from_value(value).map_err(|_| {
+        Response::failure(
+            Some(id),
+            "invalid_request",
+            "Request fields do not match the protocol schema.",
+        )
+    })
+}
