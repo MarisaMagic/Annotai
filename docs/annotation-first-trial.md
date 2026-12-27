@@ -68,7 +68,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/annotation/acceptance.
 默认在忽略的 `.runtime/verification/annotation/acceptance-<随机值>` 创建全新证据目录
 和自有 `temp`，可用 `-EvidenceDirectory <新路径>` 明确选择。已有目录拒绝覆盖。
 报告记录每套件的命令、退出码、耗时、stdout/stderr、七场景和未关闭门禁。
-自动执行 core、GUI、Python helpers/checker、wrapper、launcher、isolation 和自身契约测试。
+自动执行 core、GUI、Python helpers/checker、wrapper、launcher、isolation、自身契约和
+owned-process 生命周期测试。`PythonPath` 只接受现有 drive-absolute（`D:/...`）或
+普通 UNC（`\\server\share\...`）文件路径，规范化后的完整路径同时用于启动和报告；
+拒绝 `D:relative`、`/current-drive-root`、设备命名空间和 PATH 查询。
+
+执行层支持 **Windows PowerShell 5.1 / .NET Framework** 及项目私有 **pwsh**，两者均实际
+执行生命周期与契约测试；不是依赖仅新 .NET 才有的 `Kill(true)`。小型 tests-only C# helper
+创建自有匿名、不可继承的 Windows job（kill-on-close，不允许 breakaway），以 suspended
+创建套件，记录 PID/OS birth 后加入 job，成功才 resume。无法保证 containment 时不执行
+子程序，只终止仍 suspended 的自有句柄。没有全局进程管理器或可替换套件清单的参数。
+
+每套件默认运行上限 **600000ms**、父进程退出后的后代收尾 **2000ms**、清理核验
+**10000ms**。超时只终止该 job/后代，以 job active-count=0 和父进程句柄 wait 验证清理，
+不按用户名、进程名或递归 PID 猜测终止。最后关闭自有 job 句柄提供 kill-on-close 兜底。
+若清理无法在期限内确认，报告 FAIL/`cleanup_complete:false`，不会声称已 reap。
+输出从创建时直接写入新文件，没有等待 pipe EOF 的 `.Result`；父进程退出但后代保留
+输出句柄也有明确 `descendant_drain_timeout`，保留已获得字节并标注 `logs_partial:true`。
+`report.json` 在套件启动前、suspended PID/birth 获得后和最终清理后写入，记录
+`reason`（completed/nonzero_exit/start_failure/run_timeout/descendant_drain_timeout 等）、
+`pid`、`birth_filetime`、`process_started_utc`、`cleanup_complete`、
+`active_processes_after_cleanup`、`logs_closed`、`logs_partial` 和错误；失败启动的 PID/exit 为 null。
 
 | 退出码 | 含义 |
 |---|---|
@@ -98,10 +118,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/annotation/acceptance.
 | 6 格式往返 | PASS（核心 + 原生回调 + 独立读取） | core 23 COCO 测试含独立小数样例；Task8 inspect/index/explicit bindings/import/export 实际 **1图/4框/r8**，独立 `verify-coco.js` 复核；Task9 **2图/13框/r6**；Task10 同名 **2图/2框/r4**。原始 JPG/权重哈希不变；无外部标签抓取。开发构造格式样例不是推理答案。 |
 | 7 与现有环境共存 | **PARTIAL** | 新鲜 27 isolation +7 launcher（默认参数不变/缺core fail closed）；Task10 默认参数连接私有后端启动/退出，官方桌面原PID/start time不变，3文件 hash 与 controller只读快照一致，持久 user/machine PATH不变。截图使用 native harness scene，不是新真实对话；未发送模型。Dec19原 baseline service/config 差异保留，未重置；不声称历史baseline通过或全部官方数据均已hash。 |
 
-最终 `task10-final-v2-regression/report.json`：**112 core / 84 GUI / 38 script / 4 wrapper /
-7 launcher / 27 isolation / 7 acceptance-contract 全通过**；显式 Regression scope 为
-`REGRESSION_PASS_ONLY`、`milestone_accepted:false`、exit0。另一次默认 scope 的
-`task10-final-regression/report.json` 同套件通过仍为 `ACCEPTANCE_BLOCKED`、exit3。
+Task10 fix1 最终 `task10-fix1-regression/report.json`：**112 core / 84 GUI / 38 script /
+4 wrapper / 7 launcher / 27 isolation / 11 acceptance-contract / 28 owned-process 全通过**；
+默认 scope 仍为 `ACCEPTANCE_BLOCKED`、`milestone_accepted:false`、exit3。
+此前 `task10-final-v2-regression/report.json` 为显式 Regression scope 的 exit0/
+`REGRESSION_PASS_ONLY`（非整阶段通过）；fix1 另用真实执行层 fixture 测成功/失败分类，
+不是新增公开跳过选项。
 wrapper 额外执行其原有嵌套构建/测试，
 不重复累计为新测试数。实际 CPU 模型无需重复运行；生产推理代码未变，复核的是保留原始产物。
 

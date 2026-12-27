@@ -1,9 +1,11 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 Import-Module (Join-Path $root 'scripts/Annotai.psm1') -Force
+. (Join-Path $PSScriptRoot 'owned-process.ps1')
 $parent = Join-Path $root ('.runtime/verification/annotation/acceptance-tests-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $parent -Force | Out-Null
 $checks = 0
+$runs = 0
 function Check([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw "FAIL: $Message" }
     $script:checks++
@@ -16,17 +18,13 @@ function Run([string]$Leaf, [string[]]$Extra = @()) {
     $args = @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'acceptance.ps1'),'-EvidenceDirectory',$destination) + $Extra
     $powershell = Join-Path $PSHOME 'powershell.exe'
     if (-not (Test-Path -LiteralPath $powershell)) { $powershell = Join-Path $PSHOME 'pwsh.exe' }
-    $info = New-AnnotaiProcessInfo -FilePath $powershell -Arguments $args -WorkingDirectory $root -Environment $environment
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $p = [Diagnostics.Process]::Start($info)
-    $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
-    try {
-        if (-not $p.WaitForExit(30000)) { $p.Kill(); throw 'Owned acceptance child timed out.' }
-        $text = $out.Result + $err.Result
-        $report = Join-Path $destination 'report.json'
-        return @{ Code=$p.ExitCode; Text=$text; Report=$(if (Test-Path $report) { Get-Content $report -Raw | ConvertFrom-Json } else { $null }); Directory=$destination }
-    } finally { $p.Dispose() }
+    $script:runs++
+    $record = [ordered]@{name=($Leaf+'-'+$script:runs);executable=$powershell;arguments=$args}
+    $result = Invoke-AnnotationOwnedProcess -Record $record -WorkingDirectory $root -Environment $environment -LogDirectory $parent -TimeoutMilliseconds 30000
+    if (-not $result.cleanup_complete -or $result.reason -notin @('completed','nonzero_exit')) { throw "Acceptance contract child lifecycle failed: $($result | ConvertTo-Json -Compress)" }
+    $text = [IO.File]::ReadAllText((Join-Path $parent $result.stdout)) + [IO.File]::ReadAllText((Join-Path $parent $result.stderr))
+    $report = Join-Path $destination 'report.json'
+    return @{ Code=$result.exit_code; Text=$text; Report=$(if (Test-Path $report) { Get-Content $report -Raw | ConvertFrom-Json } else { $null }); Directory=$destination }
 }
 # A plan-only or regression-only result must never masquerade as milestone acceptance.
 $plan = Run 'plan' @('-PlanOnly')
@@ -41,4 +39,8 @@ Check ($repeat.Code -ne 0 -and (Get-FileHash (Join-Path $plan.Directory 'report.
 $bad = Run 'bad-python' @('-Scope','Regression','-PythonPath',(Join-Path $parent 'absent-python.exe'))
 Check ($bad.Code -eq 1 -and $bad.Report.regression.status -eq 'FAIL' -and -not $bad.Report.milestone_accepted -and $bad.Report.error -match 'PythonPath') 'missing explicit interpreter is reported FAIL before running suites'
 Check ($plan.Report.exit_code -eq 3 -and $bad.Report.exit_code -eq 1) 'machine report carries the exact process exit contract for blocked and failed runs'
+foreach ($path in @('D:Users/python.exe','/Users/python.exe','\Users\python.exe','\\?\D:\python.exe')) {
+    $refused = Run ('ambiguous-'+$checks) @('-PythonPath',$path)
+    Check ($refused.Code -eq 1 -and $refused.Report.error -match 'fully qualified' -and $refused.Report.regression.checks.Count -eq 0) 'ambiguous PythonPath refuses before any suite starts'
+}
 Write-Host "$checks acceptance contract checks passed. Evidence retained in ignored runtime."

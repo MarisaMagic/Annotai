@@ -9,6 +9,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 Import-Module (Join-Path $root 'scripts/Annotai.psm1') -Force
+. (Join-Path $PSScriptRoot 'owned-process.ps1')
 if (-not $EvidenceDirectory) {
     $EvidenceDirectory = Join-Path $root ('.runtime/verification/annotation/acceptance-' + [guid]::NewGuid().ToString('N'))
 }
@@ -48,9 +49,7 @@ $report = [ordered]@{
 $exitCode = 3
 try {
     if (-not $PlanOnly) {
-        if (-not $PythonPath -or -not [IO.Path]::IsPathRooted($PythonPath) -or -not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) {
-            throw 'PythonPath must explicitly name an existing authorized absolute interpreter; no auto-detection, installation or PATH fallback.'
-        }
+        $PythonPath = Resolve-AnnotationExecutablePath $PythonPath
         $environment = New-AnnotaiEnvironment -Root $root
         $environment.TEMP = $temp
         $environment.TMP = $temp
@@ -63,40 +62,30 @@ try {
             @{ name='wrapper'; file=$powershell; args=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'core-wrapper.tests.ps1')) },
             @{ name='launcher'; file=$powershell; args=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'launcher.tests.ps1')) },
             @{ name='isolation'; file=$powershell; args=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $root 'tests/isolation.tests.ps1')) },
-            @{ name='acceptance_contract'; file=$powershell; args=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'acceptance.tests.ps1')) }
+            @{ name='acceptance_contract'; file=$powershell; args=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'acceptance.tests.ps1')) },
+            @{ name='owned_process'; file=$powershell; args=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'owned-process.tests.ps1')) }
         )
         $report.regression.status = 'RUNNING'
         foreach ($command in $commands) {
-            $started = [DateTime]::UtcNow
-            $info = New-AnnotaiProcessInfo -FilePath $command.file -Arguments $command.args -WorkingDirectory $root -Environment $environment
-            $info.RedirectStandardOutput = $true
-            $info.RedirectStandardError = $true
-            $process = [Diagnostics.Process]::Start($info)
-            $stdout = $process.StandardOutput.ReadToEndAsync()
-            $stderr = $process.StandardError.ReadToEndAsync()
-            try {
-                # Read asynchronously to avoid pipe deadlock. A timeout fails closed;
-                # never kill arbitrary processes or stop an existing desktop/service.
-                if (-not $process.WaitForExit(600000)) { throw "Owned $($command.name) suite exceeded 10 minutes; inspect its still-running process before retrying." }
-                $outName = $command.name + '.stdout.txt'
-                $errName = $command.name + '.stderr.txt'
-                [IO.File]::WriteAllText((Join-Path $EvidenceDirectory $outName), $stdout.Result)
-                [IO.File]::WriteAllText((Join-Path $EvidenceDirectory $errName), $stderr.Result)
-                $state = if ($process.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }
-                $report.regression.checks += [ordered]@{ name=$command.name; status=$state; exit_code=$process.ExitCode; executable=$command.file; arguments=$command.args; stdout=$outName; stderr=$errName; duration_seconds=([DateTime]::UtcNow-$started).TotalSeconds }
-                Write-Host "$($command.name): $state (exit $($process.ExitCode))"
-            } finally { $process.Dispose() }
+            $record = [ordered]@{ name=$command.name; executable=$command.file; arguments=$command.args }
+            # Register before starting; helper persists RUNNING and suspended PID/birth
+            # before resume, so startup/timeout failures never disappear from evidence.
+            $report.regression.checks += $record
+            $result = Invoke-AnnotationOwnedProcess -Record $record -WorkingDirectory $root -Environment $environment -LogDirectory $EvidenceDirectory -Persist {
+                [IO.File]::WriteAllText($reportPath, ($report | ConvertTo-Json -Depth 12))
+            }
+            Write-Host "$($command.name): $($result.status) ($($result.reason), exit $($result.exit_code))"
         }
-        if (@($report.regression.checks | Where-Object { $_.status -ne 'PASS' }).Count) {
+        $outcome = Get-AnnotationAcceptanceOutcome -Scope $Scope -Checks $report.regression.checks
+        $report.status = $outcome.status
+        $exitCode = $outcome.exit_code
+        if ($outcome.status -eq 'FAIL') {
             $report.regression.status = 'FAIL'
-            $report.status = 'FAIL'
-            $exitCode = 1
         } else {
             $report.regression.status = 'PASS'
             foreach ($scenario in $report.scenarios) {
                 if ($scenario.id -ne 2) { $scenario.status = 'PARTIAL'; $scenario.evidence = @('Regression logs only; not native/physical acceptance.') }
             }
-            if ($Scope -eq 'Regression') { $report.status = 'REGRESSION_PASS_ONLY'; $exitCode = 0 }
         }
     }
 } catch {
