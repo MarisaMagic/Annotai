@@ -1,4 +1,5 @@
 const plugin = require('@opencode/plugin');
+const viewport = require('./viewport');
 
 module.exports = plugin.defineWindow((ctx) => {
     const env = {
@@ -21,11 +22,13 @@ module.exports = plugin.defineWindow((ctx) => {
         inputSchema: { type: 'object', properties: {}, additionalProperties: false },
         call() {
             const state = env.state;
+            const image = state.phase === 'image' ? env.Images.State(state.image) : null;
+            const readout = viewport.readout(state, image || { status: 'empty' }, env.bounds);
             return {
                 kind: 'probe', readOnly: true, phase: state.phase,
-                image: state.phase === 'image' ? env.Images.State(state.image) : null,
-                geometry: { kind: 'probe', count: state.density, operations: state.density, complexity: state.density * 4 },
-                pointer: state.pointer, lastKey: state.key, transform: state.transform,
+                image,
+                geometry: readout.geometry,
+                pointer: readout.pointer, lastKey: state.key, transform: readout.transform,
                 limits: { canvasOperations: 2048, canvasComplexity: 16384, imageReadBytes: 33554432, decodedMaxSide: 4096, mcpTimeoutSeconds: 30 },
             };
         },
