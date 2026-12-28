@@ -51,6 +51,9 @@ function Initialize-AnnotaiRuntime {
     foreach ($key in @('USERPROFILE','APPDATA','LOCALAPPDATA','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_STATE_HOME','XDG_CACHE_HOME','OPENCODE_CONFIG_DIR','RUNE_DIRS_ROOT','TEMP')) {
         New-Item -ItemType Directory -Force -Path $environment[$key] | Out-Null
     }
+    # Native Windows pickers resolve the Desktop through the isolated USERPROFILE.
+    # Materialize it without redirecting or copying the user's real Desktop.
+    New-Item -ItemType Directory -Force -Path (Join-Path $environment.USERPROFILE 'Desktop') | Out-Null
     foreach ($path in @('.runtime\data\opencode','.runtime\logs','.runtime\bin','.runtime\workspaces','.runtime\verification')) {
         New-Item -ItemType Directory -Force -Path (Join-Path $Root $path) | Out-Null
     }
@@ -68,12 +71,23 @@ function Get-AnnotaiCli {
 }
 
 function Get-AnnotaiDesktopArguments {
-    param([Parameter(Mandatory)][string]$Server)
+    param([Parameter(Mandatory)][string]$Server, [string]$Root, [switch]$Annotation)
     $uri = $null
     if (-not [Uri]::TryCreate($Server, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'http' -or $uri.Host -ne '127.0.0.1' -or $uri.Port -in @(80,4096,28894,49374) -or $uri.AbsolutePath -ne '/' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment) {
         throw 'Annotai requires an explicit private http://127.0.0.1:<port> endpoint, not an official/default service port.'
     }
-    return @('--live','--server',$Server,'--no-local-server')
+    $arguments = @('--live','--server',$Server,'--no-local-server')
+    if ($Annotation) {
+        if (-not $Root) { throw 'Annotation plugin root is missing.' }
+        $plugin = [IO.Path]::GetFullPath((Join-Path $Root 'annotation\gui'))
+        foreach ($file in @('plugin.toml','init.js','panel.js','viewport.js','canvas.js','interaction.js','gallery.js','categories.js','bridge.js','agent_bridge.js','tools.js','notifications.js','project_state.js','actions.js','locales/en.json','locales/zh-CN.json')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $plugin $file) -PathType Leaf)) { throw "Annotation plugin is missing $file at $plugin." }
+        }
+        $core = [IO.Path]::GetFullPath((Join-Path $Root '.runtime\annotation-core\target\debug\annotai-core.exe'))
+        if (-not (Test-Path -LiteralPath $core -PathType Leaf)) { throw 'Annotation core is missing. Build the controlled private binary with scripts/annotation.ps1 -Action Build.' }
+        $arguments += @('--plugin-dir', $plugin, '--annotai-core', $core)
+    }
+    return $arguments
 }
 
 function ConvertTo-AnnotaiCommandLine {
