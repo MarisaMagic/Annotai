@@ -12,14 +12,14 @@ module.exports = plugin.defineWindow(ctx => {
     const agent = require('./tools').create(services, agentBridge, app.Arg('server'), notify);
     for (const spec of require('./tools').specs(agent)) ctx.AddMcpTool(spec);
     function create() {
-    const env = { Images:ctx.GetService('Images'),Dialog:ctx.GetService('Dialog'),Layout:ctx.GetService('Layout'),I18n:ctx.GetService('I18n'),Workspace:ctx.GetService('Workspace'),Composer:ctx.GetService('Composer'),changed:ctx.CreateSignal(),state:model.initial() };
+    const env = { Images:ctx.GetService('Images'),Dialog:ctx.GetService('Dialog'),Menu:ctx.GetService('Menu'),Layout:ctx.GetService('Layout'),I18n:ctx.GetService('I18n'),Workspace:ctx.GetService('Workspace'),Composer:ctx.GetService('Composer'),changed:ctx.CreateSignal(),state:model.initial(),exampleRoot:app.Arg('annotai-core').replace(/annotation-core[\\/]target[\\/]debug[\\/]annotai-core\.exe$/,'examples/highway-demo') };
     env.bridge = require('./bridge').create(ctx.GetService('Process'),ctx.GetService('App').Arg('annotai-core'));
     env.selected = require('./gallery').cache(16*1024*1024,handle=>env.Images.Release(handle));
     env.thumbnails = require('./gallery').cache(1024*1024,handle=>env.Images.Release(handle));
     env.actions = require('./actions').create(env);
     return env;
     }
-    ctx.AddPanel({id:'main',title:'Annotations',description:'Persistent raw-coordinate box editor — no model required',icon:'photo',width:800,pane:'side',render:(view,props)=>{
+    ctx.AddPanel({id:'main',title:ctx.GetService('I18n').T('welcome.title'),description:ctx.GetService('I18n').T('description'),icon:'photo',width:816,pane:'side',render:(view,props)=>{
         const key=ctx.GetService('Servers').Current()+'|'+props.sessionId+'|'+props.directory;
         if (!sessions.has(key)) {
             if (sessions.size >= 3) {
@@ -31,9 +31,14 @@ module.exports = plugin.defineWindow(ctx => {
         }
         const env = sessions.get(key);
         env.route = { serverId: ctx.GetService('Servers').Current(), sessionId: props.sessionId, directory: props.directory };
-        return require('./panel').render(env,view,props);
+        const image=env.state.image;
+        const imagePhase=image.handle?env.Images.State(image.handle).status:'empty';
+        const thumbPhases=env.state.gallery.map(record=>{const cached=env.thumbnails.get(record.image_id);return cached?env.Images.State(cached.handle).status:'empty';}).join('|');
+        const version=[props.width,props.height,env.changed.Version(),JSON.stringify(env.I18n.Locale()),imagePhase,thumbPhases].join(':');
+        return view.Memo('annotai-workbench',version,()=>require('./panel').render(env,view,props));
     }});
     ctx.AddCommand({id:'open',title:'Annotation: Open box editor',requiresSession:true,run:()=>ctx.GetService('Layout').OpenPanel('main')});
+    ctx.AddCommand({id:'workbench',title:'标注：打开图像标注工作台',requiresSession:true,run:()=>ctx.GetService('Layout').OpenPanel('main')});
     ctx.FocusChanged.Connect(focused=>{if(!focused)for(const env of sessions.values())if(!model.saveBlocked(env.state.save))env.actions.cancel();});
     ctx.Disposing.Connect(()=>{for(const env of sessions.values()){env.state.generation++;env.state.lifecycle='disposed';env.selected.clear();env.thumbnails.clear();}sessions.clear();});
 });

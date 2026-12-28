@@ -72,7 +72,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/annotation.ps1 -Acti
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1 -Annotation
 ```
 
-首次还需上面的桌面构建。命令面板选择 **Annotation: Open box editor**。普通启动、双击入口和现有快捷方式**不默认开启标注**；缺少固定路径的 core 或插件时在启动后端前报错，不从 PATH 寻找替代品。浏览、手工编辑、重开和导出无需推理环境或模型登录。详见[完整试用与七场景验收状态](docs/annotation-first-trial.md)和[真实本地检测示例](docs/annotation-model-example.md)。
+首次还需上面的桌面构建。命令面板选择 **标注：打开图像标注工作台**（原英文命令仍可用），欢迎页可打开本机高速公路示例。当前工作台已按确认的A方案重构，操作与示例准备见[工作台试用](docs/annotation-workbench.md)。普通启动、双击入口和现有快捷方式**不默认开启标注**；缺少固定路径的 core 或插件时在启动后端前报错，不从 PATH 寻找替代品。浏览、手工编辑、重开和导出无需推理环境或模型登录。详见[完整试用与七场景验收状态](docs/annotation-first-trial.md)和[真实本地检测示例](docs/annotation-model-example.md)。
 
 桌面必须从子模块固定源码重新构建，包含取消拖动的 host 修复；不要将旧二进制当作已验收版本。当前源码提交 `869885d14d` 仍只在本地，跨机器获取前须按[源码先发布顺序](docs/annotation-first-trial.md#构建与源码交付边界)获准发布两个仓库，本文不执行发布。
 

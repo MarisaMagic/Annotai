@@ -46,4 +46,18 @@ check('source snapshots remain unchanged after transform and box drafts', () => 
     assert.deepEqual(object.bbox,[100,200,200,300]);
     assert.deepEqual(interaction.step(state,{type:'up'},c).effects[0].operations[0],{op:'update',object_id:'a',expected_version:1,category_id:'car',bbox:[200,300,200,300]});
 });
+check('stationary selection on fractional source coordinates never creates a floating-point edit',()=>{
+    const c={...context,transform:{scale:772/1920,x:8,y:71},objects:[{object_id:'fractional',category_id:'car',version:1,bbox:[652.4444444444445,765.5921052631578,167.11111111111111,186.51315789473685]}]};
+    let state=interaction.step({phase:'idle'},{type:'down',x:300,y:400,tool:'select'},c).state;
+    state=interaction.step(state,{type:'move',x:300,y:400},c).state;
+    const result=interaction.step(state,{type:'up'},c);
+    assert.equal(result.effects.length,0);assert.equal(result.state.phase,'idle');
+});
+check('native same-pixel click preserves exact fractional box identity without a phantom save',()=>{
+    const c={...context,width:1920,height:1080,transform:{scale:772/1920,x:8,y:69.375},objects:[{object_id:'native',category_id:'car',version:1,bbox:[1022.1761658031088,714.0932642487046,99.4818652849741,74.61139896373061]}]};
+    let state=interaction.step({phase:'idle'},{type:'down',x:440,y:372,tool:'select'},c).state;
+    assert.equal(state.phase,'move');state=interaction.step(state,{type:'move',x:440,y:372},c).state;
+    assert.deepEqual(state.bbox,c.objects[0].bbox);
+    assert.deepEqual(interaction.step(state,{type:'up'},c).effects,[]);
+});
 console.log('GUI interaction: ' + checks + ' checks passed');

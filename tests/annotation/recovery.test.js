@@ -274,7 +274,8 @@ function renderPanel(env) {
     new Function('require','exports',fs.readFileSync(filename,'utf8'))(load,exported);
     env.Images.State=()=>({status:'loaded',width:100,height:100});
     env.state.image.handle='owned';
-    return exported.render(env,null,{width:224,height:590});
+    env.state.image.record.source_path='D:/owned/image.jpg';
+    return exported.render(env,null,{width:816,height:590});
 }
 function element(tree,key){if(tree&&tree.props&&tree.props.key===key)return tree;for(const child of Array.isArray(tree.children)?tree.children:[]){const found=element(child,key);if(found)return found;}}
 for(const phase of ['draw','move','resize'])test('production panel wheel callback cancels active '+phase,async()=>{

@@ -16,6 +16,7 @@ exports.deliver = async function (environments, fixed, image, result, operation)
         }
         const record = env.state.image.record;
         const affected = image ? [image] : (result.images || result.entries || []);
+        if(env.actions.agentResult&&['annotations.apply','annotations.apply_file','annotations.undo'].includes(operation))work.push(env.actions.agentResult(affected,result));
         if (record && affected.some(item => item.image_id === record.image_id && (!item.content_version || item.content_version === record.content_version))) {
             work.push(env.actions.externalUpdate(model.identity(env.state), result));
         }

@@ -1,5 +1,10 @@
 # Desktop box editor
 
+**2026-12-28:** native workbench rebuilt against approved A design. Current
+controls, examples and boundaries: [workbench trial](../../docs/annotation-workbench.md).
+Technical persistence/authority contracts below remain applicable; engineering
+buttons now live under the project menu rather than always-on rows.
+
 Opt in with `scripts/dev.ps1 -Annotation`. Build the private core first with
 `scripts/annotation.ps1 -Action Build`; the launcher refuses a missing core
 before starting a backend. Default desktop startup remains unchanged.
@@ -13,8 +18,9 @@ initializes a browsed location. The second prompt selects the management
 directory (blank `.annotai`, relative or absolute alternate supported).
 No labels, categories or images are guessed. Native **Add images…** selects an
 explicit batch ≤200; **Paths…** accepts explicit newline-separated paths.
-Only the eight-image gallery page has thumbnails. Next/First change that page.
-Each thumbnail has the stable ID prefix; selected source's full path is shown.
+Only the eight-image window has decoded thumbnails. Continuous previous/next
+changes that window; metadata is bounded to200 records per segment, sorted
+within each segment. Stable identity and full paths live in tooltip/details.
 
 Create/select/rename a category. Select **draw**, drag and release once to save;
 **select** hits a box, drags to move, or uses constant-screen corner handles to
@@ -24,8 +30,8 @@ Fit and **1:1 raw** affect only the viewport. 1:1 raw is a coordinate scale,
 not a guarantee of original-resolution preview detail.
 
 While the canvas is focused: Delete removes the selected box, Escape cancels,
-Home fits, Left/Right selects an adjacent visible image. No global save/undo
-bindings, letter shortcuts or Space capture are registered. Text fields,
+Home/0 fits, Left/Right selects an adjacent image across windows. V/H/R/E and
+mod+Z are canvas-scoped; no global save/undo or Space capture. Text fields,
 composer and terminal retain their keys. **Cancel draft** is also explicit.
 Native canvas Escape/focus-loss cancellation requires the included narrow
 host forwarding fix (`Drag::cancelled()` on canvas pointer-up); an older
@@ -88,8 +94,8 @@ was not removed from the milestone or accepted solely from core unit tests.
   a missing/evicted/failed handle is never labeled permanently loading.
 - 1000 complete boxes (≤1005 canvas operations/4020 complexity with handles),
   ≤2000 categories/history entries; exceeding a budget refuses, never truncates
-  geometry. Gallery pages8, core indexing200. Native labels are not painted over
-  every box to avoid unbounded text/layout cost.
+geometry. Gallery windows8, core indexing200. Labels are collision-aware and
+bounded to80, selected first; all bounded box geometry remains present.
 - Tests: `scripts/annotation.ps1 -Action TestGui` runs the real pure modules with
   private Bun, missing modules/runtime fail explicitly. No desktop test harness
   or mock GPU/OS-input claims; native captures are separate evidence.

@@ -1,13 +1,13 @@
 [CmdletBinding()]
-param([ValidateSet('Build','Test','TestGui')][string]$Action = 'Build', [string]$TestName)
+param([ValidateSet('Build','Test','TestGui','TestExample')][string]$Action = 'Build', [string]$TestName)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if ($Action -eq 'TestGui') {
+if ($Action -in @('TestGui','TestExample')) {
     if ($TestName) { throw '-TestName is only valid with -Action Test.' }
     $root = Split-Path $PSScriptRoot -Parent
     $bun = Join-Path $root '.tools\bun\bun-windows-x64\bun.exe'
     if (-not (Test-Path -LiteralPath $bun -PathType Leaf)) { throw 'Private Bun is missing; PATH fallback is prohibited.' }
-    $modules = @('viewport.js','interaction.test.js','bridge.test.js','actions.test.js','recovery.test.js','tools.test.js')
+    $modules = if($Action -eq 'TestExample') { @('example.test.js') } else { @('viewport.js','interaction.test.js','bridge.test.js','actions.test.js','recovery.test.js','tools.test.js','workbench.test.js','navigation.test.js','follow.test.js','localization.test.js') }
     foreach ($module in $modules) {
         $file = Join-Path $root "tests\annotation\$module"
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "GUI test module missing: $module" }

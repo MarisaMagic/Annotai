@@ -27,7 +27,7 @@ exports.step = function (state, event, context) {
         const p = { x: clamp(point.x, 0, context.width), y: clamp(point.y, 0, context.height) };
         if (state.phase === 'draw') return none({ ...state, bbox: [Math.min(p.x,state.start.x), Math.min(p.y,state.start.y), Math.abs(p.x-state.start.x), Math.abs(p.y-state.start.y)] });
         const b = state.original.bbox;
-        if (state.phase === 'move') return none({ ...state, bbox: [clamp(b[0]+p.x-state.start.x,0,context.width-b[2]),clamp(b[1]+p.y-state.start.y,0,context.height-b[3]),b[2],b[3]] });
+        if (state.phase === 'move') return none({ ...state, bbox: [clamp(b[0]+(p.x-state.start.x),0,context.width-b[2]),clamp(b[1]+(p.y-state.start.y),0,context.height-b[3]),b[2],b[3]] });
         const anchor = { x: state.corner % 2 ? b[0] : b[0]+b[2], y: state.corner >= 2 ? b[1] : b[1]+b[3] };
         return none({ ...state, bbox: [Math.min(p.x,anchor.x),Math.min(p.y,anchor.y),Math.abs(p.x-anchor.x),Math.abs(p.y-anchor.y)] });
     }

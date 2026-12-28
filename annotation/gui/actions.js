@@ -1,6 +1,7 @@
 const model = require('./project_state');
 const bridge = require('./bridge');
 const interaction = require('./interaction');
+const presentation = require('./presentation');
 
 exports.create = function (env) {
     const fire = () => env.changed.Fire();
@@ -12,6 +13,7 @@ exports.create = function (env) {
     const call = (op, payload, info = project()) => env.bridge.call(op, { workspace_root: info.workspace_root, management_directory: info.management_directory, ...payload }, info.project_id);
     const message = error => { state().message = String(error.message || error); fire(); };
     const blocked = () => model.saveBlocked(state().save);
+    const t = key => require('./strings').text(env,key);
     function viewRequest(channel) {
         const ticket={identity:identity(),epoch:state().editEpoch};
         state().requests[channel]=ticket;
@@ -56,14 +58,14 @@ exports.create = function (env) {
         if (!result.values.some(c => c.category_id === state().category)) state().category = result.values[0] ? result.values[0].category_id : null;
         fire();
     }
-    async function gallery(cursor = null, external = false) {
+    async function gallery(cursor = null, external = false, window) {
         if (blocked() && !external) return;
         const projectState=state().project;
         const request={phase:'loading',cursor};
         state().galleryRequest=request;
         const active=()=>state().project===projectState && state().galleryRequest===request && state().lifecycle!=='disposed';
         let result;
-        try { result = await call('images.list',{ cursor, limit: 8 }); }
+        try { result = window || await call('images.list',{ cursor, limit: 8 }); }
         catch (error) { if (active()) { state().galleryRequest={phase:'error',message:String(error.message)}; message(error); } return; }
         if (!active()) return;
         state().gallery = result.images; state().cursor = result.next_cursor;
@@ -87,8 +89,9 @@ exports.create = function (env) {
         }
         if (active()) state().galleryRequest={phase:'ready',cursor};
     }
-    async function select(record) {
-        if (blocked()) { message('Resolve the pending save (Retry or Cancel draft) before switching images.'); return; }
+    async function select(record, automatic = false) {
+        if (blocked()) { message(t('pending.resolve')); return; }
+        if(!automatic)api.takeover();
         model.touch(state());
         state().generation++; const id = { ...identity(), image_id: record.image_id, content_version: record.content_version };
         state().save={phase:'idle'};
@@ -110,12 +113,12 @@ exports.create = function (env) {
             if (current(id)) { state().image={...state().image,phase:'ready'}; fire(); await settle(); }
         } catch (error) { if (current(id)) { state().image = { phase: 'error', record, message: String(error.message) }; fire(); } }
     }
-    async function open(create) {
-        if (blocked()) { message('Resolve pending save before changing project.'); return; }
+    async function open(create, chosen) {
+        if (blocked()) { message(t('pending.resolve')); return; }
         const valid=viewRequest('open');
-        const root = await env.Dialog.PromptAsync({ title: create ? 'Initialize annotation project — existing image directory' : 'Open annotation project — image directory', initial: env.Composer.Directory() });
+        const root = chosen ? chosen.workspace_root : await env.Dialog.PromptAsync({ title: t(create?'project.create.prompt':'project.open.prompt'), initial: env.Composer.Directory() });
         if (!root || !valid()) return;
-        const management = await env.Dialog.PromptAsync({ title: 'Management directory (blank = .annotai; absolute alternate allowed)', initial: '' });
+        const management = chosen ? chosen.management_directory||'' : await env.Dialog.PromptAsync({ title: t('project.management.prompt'), initial: '' });
         if (management === null || management === undefined || !valid()) return;
         model.touch(state());
         state().generation++; const generation = state().generation;
@@ -124,8 +127,12 @@ exports.create = function (env) {
             const info = await env.bridge.call(create ? 'project.create' : 'project.open', { workspace_root: root, management_directory: management || null });
             if (generation !== state().generation) return;
             state().project = { phase: 'ready', info, key: [info.workspace_root,info.management_directory,info.project_id].join('|') };
-            state().revision = info.revision; state().message = 'Project opened. Editing is not a review/quality assertion.'; fire();
-            await categories(); if (generation === state().generation) await gallery();
+            state().revision = info.revision; state().message = ''; fire();
+            state().galleryOffset=0;state().galleryTrail=[];
+            state().browser=null;state().browserEventRevision=0;state().agentIssue=null;
+            state().follow={phase:'following',latest:null};state().lastSaved=null;state().visibility={phase:'visible',hidden:[]};
+            await categories(); if (generation === state().generation) await api.browse();
+            if(generation===state().generation&&state().gallery[0])await select(state().gallery[0],true);
         } catch (error) { if (generation === state().generation) { state().project = { phase: 'error', message: String(error.message) }; fire(); } }
     }
     async function save(pending, retry) {
@@ -152,7 +159,8 @@ exports.create = function (env) {
             }
             state().save = successful ? { phase: 'saved', outcome } : model.failed(pending, outcome.status + ': ' + outcome.issues.map(i => i.code).join(', ') + '. Exact retry replays this outcome; cancel draft then refresh to resolve.');
             state().interaction = successful ? { phase: 'idle', selected: state().interaction.selected } : { ...state().interaction, phase: 'error' };
-            state().message = successful ? 'Saved revision ' + outcome.revision + (outcome.replayed ? ' (recorded outcome)' : '') : state().save.message;
+            state().message = successful ? '' : state().save.message;
+            if(successful)state().lastSaved={revision:outcome.revision,image_id:pending.identity.image_id};
             if(reloadError) state().message+='; current image unavailable: '+reloadError.message+'. Navigate or reindex the source.';
             if (successful && state().history.length) api.history();
             fire();
@@ -163,6 +171,7 @@ exports.create = function (env) {
     }
     function submit(operations, operation = 'annotations.apply', extra = {}) {
         if (state().image.phase !== 'ready' || blocked() || state().sourceUpdate) return;
+        api.takeover();
         model.touch(state());
         const id = identity();
         const pending = { ...model.pending({ ...location(), submission_id: bridge.id(), image_id: id.image_id, content_version: id.content_version, ...(operation === 'annotations.apply' ? { operations } : extra) },id,operation), info: { ...project() } };
@@ -224,6 +233,7 @@ exports.create = function (env) {
     }
     async function settle() {
         await reconcileSource();
+        await api.consumeFollow();
         const pending=state().pendingRefresh;
         if (!pending) return;
         if (!current(pending.identity)) { if(state().pendingRefresh===pending)state().pendingRefresh=null; return; }
@@ -240,7 +250,39 @@ exports.create = function (env) {
     }
     const api = {
         open, select, categories, gallery,
-        editView(change) { if(blocked())return; model.touch(state());state().interaction={phase:'idle',selected:state().interaction.selected};state().pointer=null;change();fire();return settle(); },
+        takeover() { state().follow=require('./follow').step(state().follow,{type:'manual'}); },
+        async agentResult(affected,result) {
+            const image=affected[affected.length-1];
+            if(!image||!image.image_id||!image.content_version)return;
+            if((result.issues||[]).length||result.failed||result.conflicts||['conflict','failed','partial'].includes(result.status)){
+                state().agentIssue={image_id:image.image_id,status:result.status||'failed',issues:(result.issues||[]).length+(result.failed||0)+(result.conflicts||0),submission_id:result.submission_id||null};
+                fire();return;
+            }
+            if(!['changed','noop'].includes(result.status))return;
+            const revision=result.current_revision===undefined?result.revision:result.current_revision;
+            state().follow=require('./follow').step(state().follow,{type:'result',target:{image_id:image.image_id,content_version:image.content_version,revision:revision||0}});
+            fire();await api.consumeFollow();
+        },
+        async consumeFollow() {
+            const follow=state().follow;
+            if(!follow||follow.phase!=='following'||!follow.latest||blocked()||state().sourceUpdate||state().interaction.phase!=='idle')return;
+            if(env.Layout.PanelState&&!['visible','selected'].includes(env.Layout.PanelState('main',env.route&&env.route.sessionId)))return;
+            const latest=follow.latest;
+            const record=state().image.record;
+            if(record&&record.image_id===latest.image_id)return;
+            const records=state().browser?state().browser.records:state().gallery;
+            const target=records.find(r=>r.image_id===latest.image_id&&r.content_version===latest.content_version&&r.status==='ready');
+            if(!target)return;
+            const epoch=state().editEpoch;
+            const browser=state().browser;
+            if(browser){
+                const offset=(browser.base||0)+Math.floor(records.indexOf(target)/8)*8;
+                if(offset!==(state().galleryOffset||0))await api.galleryWindow(offset);
+            }
+            if(state().follow!==follow||state().editEpoch!==epoch||blocked())return;
+            await select(target,true);
+        },
+        editView(change, automatic = false) { if(blocked())return;if(!automatic)api.takeover(); model.touch(state());state().interaction={phase:'idle',selected:state().interaction.selected};state().pointer=null;change();fire();return settle(); },
         // Task8 refresh hook: call only for the matching affected image. No focus, scroll, or viewport follow.
         async externalUpdate(id,result) {
             if(!current(id))return;
@@ -252,6 +294,8 @@ exports.create = function (env) {
         },
         async externalIndex(result) {
             if (state().project.phase !== 'ready' || state().lifecycle === 'disposed') return;
+            if(result.revision<Math.max(state().sourceRevision||0,state().browserEventRevision||0,state().browser?state().browser.revision:0))return;
+            state().browserEventRevision=result.revision;
             const selected = state().image.record;
             const record = selected && result.entries.find(entry => entry.image_id === selected.image_id);
             let update = Promise.resolve();
@@ -270,7 +314,8 @@ exports.create = function (env) {
                 }
             }
             // Gallery/source availability must not depend on querying objects with the obsolete token.
-            await Promise.all([update, gallery(state().galleryCursor, true)]);
+            if(state().browser)await Promise.all([update,api.refreshBrowser(true,result.revision)]);
+            else await Promise.all([update, gallery(state().galleryCursor, true)]);
         },
         async refreshImage(id) {
             if(!current(id) || state().image.phase!=='ready' || blocked() || state().sourceUpdate || state().interaction.phase!=='idle')return;
@@ -278,9 +323,9 @@ exports.create = function (env) {
             try{await refreshObjects(id,valid);}catch(error){if(valid())message(error);}
         },
         async indexPaths() {
-            if (blocked()) { message('Resolve pending save before indexing.'); return; }
+            if (blocked()) { message(t('pending.resolve')); return; }
             const id=identity();
-            const text=await env.Dialog.PromptAsync({title:'Explicit image paths — one per line, maximum 200',placeholder:'D:/authorized/image.jpg'});
+            const text=await env.Dialog.PromptAsync({title:t('image.paths.prompt'),placeholder:'D:/images/example.jpg'});
             if (!text || !current(id) || blocked()) return;
             await api.indexBatch(text.split(/\r?\n/).map(p=>p.trim()).filter(Boolean),id);
         },
@@ -291,9 +336,9 @@ exports.create = function (env) {
             try { const result = await call('images.index',{ paths }); if (current(id)) { state().message = 'Indexed ' + result.entries.length + ' explicit sources.'; await api.externalIndex(result); } } catch (error) { if (current(id)) message(error); }
         },
         async index() {
-            if (blocked()) { message('Resolve pending save before indexing.'); return; }
+            if (blocked()) { message(t('pending.resolve')); return; }
             const id = identity();
-            const paths = await env.Workspace.PickFileAsync({ title: 'Explicit images — maximum 200 per batch', multiple: true, extensions: ['jpg','jpeg','png'] });
+            const paths = await env.Workspace.PickFileAsync({ title: t('image.add.prompt'), multiple: true, extensions: ['jpg','jpeg','png'] });
             if (!paths || !current(id) || blocked()) return;
             await api.indexBatch(paths,id);
         },
@@ -301,7 +346,8 @@ exports.create = function (env) {
             if (state().image.phase !== 'ready' || blocked() || state().interaction.phase!=='idle') return;
             const id = identity();
             const valid=viewRequest('history');
-            try { const result = await pages('annotations.history','history',{ image_id: id.image_id },2000,valid); if (result && valid()) { state().history = result.values.slice().reverse(); fire(); } } catch (error) { if (valid()) message(error); }
+            try { const result = await pages('annotations.history','history',{ image_id: id.image_id },2000,valid); if (result && valid()) { state().history = result.values.slice().reverse(); fire(); return state().history; } } catch (error) { if (valid()) message(error); }
+            return null;
         },
         undo(target) { submit(null,'annotations.undo',{ revision: target.revision, ordinal: target.ordinal }); },
         submit, retry() { if (state().save.phase === 'error') {model.touch(state());return save(state().save,true);} },
@@ -332,20 +378,21 @@ exports.create = function (env) {
         async refresh() {
             if (state().project.phase !== 'ready' || blocked() || state().interaction.phase!=='idle') return;
             if (state().sourceUpdate) {
-                await Promise.all([reconcileSource(), gallery(state().galleryCursor, true)]);
+                await Promise.all([reconcileSource(),state().browser?api.refreshBrowser(true):gallery(state().galleryCursor,true)]);
                 return;
             }
             const id=identity();
             const valid=viewRequest('manualRefresh');
-            try { await categories(valid); if(!valid())return; if(state().image.phase==='ready')await refreshObjects(id,valid); if(!valid())return; await gallery(state().galleryCursor); }
+            try { await categories(valid); if(!valid())return; if(state().image.phase==='ready')await refreshObjects(id,valid); if(!valid())return; if(state().browser)await api.refreshBrowser();else await gallery(state().galleryCursor); }
             catch(error){if(valid())message(error);}
         },
         async export() {
-            if (blocked() || state().interaction.phase !== 'idle') { message('Finish or cancel the draft before exporting saved annotations.'); return; }
+            if (blocked() || state().interaction.phase !== 'idle') { message(t('export.finish')); return; }
             if (!state().gallery.length) return;
             const id = identity(); const info = { ...project() }; const image_ids = state().gallery.map(i => i.image_id);
-            const destination = await env.Dialog.PromptAsync({ title: 'Export these ' + image_ids.length + ' visible images to a NEW directory (no overwrite)', placeholder: 'D:/exports/new-subset' });
-            if (!destination || !current(id) || blocked() || state().interaction.phase!=='idle') return;
+            const scope=state().gallery.map(i=>i.image_id+'|'+i.content_version).join(';');
+            const destination = await env.Dialog.PromptAsync({ title: t('export.scope')+' · '+image_ids.length, placeholder: 'D:/exports/new-subset' });
+            if (!destination || !current(id) || blocked() || state().interaction.phase!=='idle'||state().gallery.map(i=>i.image_id+'|'+i.content_version).join(';')!==scope) return;
             try { const result = await call('coco.export',{ image_ids, destination },info); if (current(id)) { state().message = 'Exported ' + result.exported + '/' + result.selected + ' images, ' + result.annotations + ' boxes; failed ' + result.failed + ', unprocessed ' + result.unprocessed + '. Quality not verified.'; fire(); } } catch (error) { if (current(id)) message(error); }
         },
         pointer(type,event,transform) {
@@ -356,31 +403,37 @@ exports.create = function (env) {
                 return;
             }
             if (type === 'down' && event.button && !['left','middle'].includes(event.button)) return;
-            if(type==='down')model.touch(state());
+            if(type==='down'){api.takeover();model.touch(state());}
             const r = state().image.record;
             state().pointer = { x: event.x, y: event.y, width: env.bounds.width, height: env.bounds.height };
-            const result = interaction.step(state().interaction,{ ...event, type: event.cancelled ? 'cancel' : type, tool: event.button === 'middle' ? 'pan' : state().tool },{ width:r.raw_width,height:r.raw_height,category:state().category,objects:state().image.objects,transform });
+            const visible=presentation.visible(state());
+            if(state().interaction.selected&&!visible.some(o=>o.object_id===state().interaction.selected))state().interaction={phase:'idle'};
+            const result = interaction.step(state().interaction,{ ...event, type: event.cancelled ? 'cancel' : type, tool: event.button === 'middle' ? 'pan' : state().tool },{ width:r.raw_width,height:r.raw_height,category:state().category,objects:visible,transform });
             state().interaction = result.state;
             if (type === 'down') env.Layout.Focus('annotai-viewport');
             for (const effect of result.effects) { if (effect.type === 'transform') state().transform = { mode:'free',...effect.transform }; if (effect.type === 'submit') submit(effect.operations); }
             fire();
             if(state().interaction.phase==='idle')settle();
         },
-        deleteSelected() { const o = state().image.objects && state().image.objects.find(o => o.object_id === state().interaction.selected); if (o) submit([{op:'delete',object_id:o.object_id,expected_version:o.version}]); },
-        classSelected() { const o = state().image.objects && state().image.objects.find(o => o.object_id === state().interaction.selected); if (o && state().category) submit([{op:'update',object_id:o.object_id,expected_version:o.version,category_id:state().category,bbox:o.bbox}]); },
+        deleteSelected() { const o = presentation.visible(state()).find(o => o.object_id === state().interaction.selected); if (o) submit([{op:'delete',object_id:o.object_id,expected_version:o.version}]); },
+        classSelected() { const o = presentation.visible(state()).find(o => o.object_id === state().interaction.selected); if (o && state().category) submit([{op:'update',object_id:o.object_id,expected_version:o.version,category_id:state().category,bbox:o.bbox}]); },
         key(event) {
             state().lastKey=event.keyName;
             if (env.Composer.Focused()) return;
             if (event.keyName === 'Escape') { api.cancel(); return; }
             if(blocked())return;
+            if(event.keyName==='mod+z'){api.quickUndo();return;}
+            if(event.ctrl||event.meta||event.alt||event.mod)return;
+            const tool={v:'select',r:'draw',h:'pan'}[event.keyName.toLowerCase()];
+            if(tool){api.editView(()=>{state().tool=tool;});return;}
+            if(event.keyName==='e'){api.toggleVisibility();return;}
             if (event.keyName === 'Delete') api.deleteSelected();
-            if (event.keyName === 'Home') api.editView(()=>{state().transform = { mode: 'fit' };});
+            if (event.keyName === 'Home'||event.keyName==='0') api.editView(()=>{state().transform = { mode: 'fit' };});
             if (event.keyName === 'ArrowLeft' || event.keyName === 'ArrowRight') {
-                const i = state().gallery.findIndex(r => r.image_id === identity().image_id);
-                const record = state().gallery[i+(event.keyName === 'ArrowRight' ? 1 : -1)]; if (record) select(record);
+                api.navigate(event.keyName==='ArrowRight'?1:-1);
             }
             fire();
         },
     };
-    return api;
+    return Object.assign(api,require('./navigation').create(env,api,call,gallery,select),require('./workbench_actions').create(env,api));
 };

@@ -1,76 +1,72 @@
 const ui = require('@opencode/ui');
 const canvas = require('./canvas');
 const viewport = require('./viewport');
-const categories = require('./categories');
 const model = require('./project_state');
-const gallery = require('./gallery');
+const presentation = require('./presentation');
+const control = require('./components/controls');
 exports.render = function (env, view, props) {
-    const s = env.state;
-    const bounds = { width: Math.max(100,props.width-24), height: Math.max(100,props.height-390) };
-    if (env.bounds && (env.bounds.width !== bounds.width || env.bounds.height !== bounds.height)) { env.actions.editView(()=>{}); }
-    env.bounds = bounds;
-    const decoded = s.image.phase === 'ready' ? env.Images.State(s.image.handle) : {status:'empty'};
-    const ready = s.image.phase === 'ready' && decoded.status === 'loaded';
-    const button = (text,key,onPress) => ui.button({text,key,size:'small',onPress});
-    const transform = ready ? canvas.transform(s,bounds) : null;
-    const zoom = (factor,x,y) => { if (!ready) return; env.actions.editView(()=>{s.transform={mode:'free',...viewport.zoom(transform,factor,x,y)};}); };
-    const selected = ready ? s.image.objects.find(o => o.object_id===s.interaction.selected) : null;
-    const pointer = viewport.readout(s,decoded,bounds).pointer;
-    const busy = s.project.phase !== 'ready';
-    const thumbs = s.gallery.map((record,index) => {
-        const cached = env.thumbnails.get(record.image_id);
-        const thumbnail=gallery.thumbnailState(s.thumbnails[record.image_id],cached,cached?env.Images.State(cached.handle):null);
-        return ui.col({key:'thumb-'+record.image_id,w:92,gap:2,clip:true},[
-            cached && thumbnail==='ready' ? ui.surface({image:cached.handle,w:72,h:42,fit:'contain',label:record.source_path}) : ui.text(thumbnail,{size:10}),
-            ui.button({text:(index+1)+': '+record.source_path.split(/[\\/]/).pop(),key:'image-'+record.image_id,w:90,size:'small',onPress:()=>env.actions.select(record)}),
-            ui.text(record.image_id.slice(0,8),{size:9,color:'text-weak'}),
-        ]);
-    });
-    return ui.col({w:'full',h:'full',pad:12,gap:6,fill:'bg-base'},[
-        ui.row({gap:5,wrap:true},[
-            button('Initialize','annotai-init',()=>env.actions.open(true)),button('Open project','annotai-open',()=>env.actions.open(false)),
-            ...(!busy?[button('Add images…','annotai-index',()=>env.actions.index()),button('Paths…','annotai-paths',()=>env.actions.indexPaths()),button('Refresh','annotai-refresh',()=>env.actions.refresh()),button('Export visible COCO','annotai-export',()=>env.actions.export())]:[]),
-        ]),
-        ui.text(s.project.phase==='ready'?s.project.info.workspace_root+' | '+s.project.info.management_directory:'Project: '+s.project.phase+(s.project.message?' — '+s.project.message:''),{size:11,color:'text-weak',truncate:true}),
-        ...(!busy?[
-            ui.row({gap:4,wrap:true},[
-                button('Category: '+(s.categories.find(c=>c.category_id===s.category)||{name:'none'}).name,'annotai-category',async()=>{
-                    if(model.saveBlocked(s.save))return;
-                    const generation=s.generation;
-                    const value=await env.Dialog.SelectAsync({title:'Select category',options:s.categories.map(c=>({value:c.category_id,label:c.name})),value:s.category});
-                    if(value && generation===s.generation)env.actions.editView(()=>{s.category=value;});
-                }),
-                button('New class','annotai-new-class',()=>categories.edit(env,false)),button('Rename class','annotai-rename-class',()=>categories.edit(env,true)),
-                button('Apply class to box','annotai-change-class',()=>env.actions.classSelected()),
-            ]),
-            ui.row({gap:4,wrap:true},[
-                ...['select','draw','pan'].map(tool=>button((s.tool===tool?'● ':'')+tool,'annotai-tool-'+tool,()=>env.actions.editView(()=>{s.tool=tool;}))),
-                button('Fit','annotai-fit',()=>env.actions.editView(()=>{s.transform={mode:'fit'};})),
-                button('1:1 raw','annotai-actual',()=>{if(ready)env.actions.editView(()=>{s.transform={mode:'free',scale:1,x:(bounds.width-s.image.record.raw_width)/2,y:(bounds.height-s.image.record.raw_height)/2};});}),
-                button('−','annotai-minus',()=>zoom(.8,bounds.width/2,bounds.height/2)),button('+','annotai-plus',()=>zoom(1.25,bounds.width/2,bounds.height/2)),
-                button('Delete box','annotai-delete',()=>env.actions.deleteSelected()),button('Cancel draft','annotai-cancel-drag',()=>env.actions.cancel()),button('History / undo','annotai-history',()=>env.actions.history()),
-            ]),
-        ]:[]),
-        ui.text('Save: '+s.save.phase+' / '+s.interaction.phase+' · key='+(s.lastKey||'—')+(s.save.message?' — '+s.save.message:'')+(selected?' | selected '+selected.object_id.slice(0,8)+' v'+selected.version+' protected='+selected.protected:''),{size:11,color:s.save.phase==='error'?'status-warning':'text-weak',truncate:true}),
-        ...(s.externalUpdate?[ui.text('Agent update: '+s.externalUpdate.status+' · issues '+s.externalUpdate.issues+' · '+(s.externalUpdate.submission_id||'dataset')+' (refresh saved data when idle)',{size:11,color:'text-weak',truncate:true})]:[]),
-        ...(s.sourceUpdate?[ui.text('Source changed after indexing: '+(s.sourceUpdate.record.reason||s.sourceUpdate.record.content_version||'unavailable')+'. Retained Human draft uses the previous source; resolve Retry / Cancel before editing.',{size:11,color:'status-warning',wrap:true})]:[]),
-        ...(s.save.phase==='error'?[ui.row({gap:4},[button('Retry exact save','annotai-retry',()=>env.actions.retry()),button('Cancel draft','annotai-cancel',()=>env.actions.cancel())])]:[]),
-        ui.frame({key:'annotai-viewport',w:bounds.width,h:bounds.height,clip:true,focusable:true,fill:'surface-1',keys:['Escape','Delete','Home','ArrowLeft','ArrowRight'],onKey:event=>env.actions.key(event)},[
+    const s=env.state,layout=require('./layout').measure(props.width,props.height);
+    env.t=(key,values)=>require('./strings').text(env,key,values);
+    const t=env.t;
+    const bounds={width:layout.stage.width,height:layout.stage.height,inset:8};
+    if(env.bounds&&(env.bounds.width!==bounds.width||env.bounds.height!==bounds.height))env.actions.editView(()=>{},true);
+    env.bounds=bounds;
+    const busy=model.saveBlocked(s.save);
+    const decoded=s.image.phase==='ready'?env.Images.State(s.image.handle):{status:'empty'};
+    const ready=s.image.phase==='ready'&&decoded.status==='loaded';
+    const transform=ready?canvas.transform(s,bounds):null;
+    const visible=presentation.visible(s);
+    const selected=visible.find(o=>o.object_id===s.interaction.selected);
+    const record=s.image.record;
+    const index=record?s.gallery.findIndex(r=>r.image_id===record.image_id):-1;
+    const text=control.text;
+    if(s.project.phase!=='ready')return ui.col({key:'annotai-welcome',w:'full',h:'full',align:'center',justify:'center',gap:18,pad:32},[
+        require('./icons').render(ui,'image','text-weak',34),
+        text(ui,t('welcome.title'),{size:20,color:'text-strong',weight:'semibold'}),text(ui,t('welcome.subtitle'),{wrap:true,align:'center'}),
+        ui.row({gap:10},[ui.button({key:'annotai-open',text:t('project.open'),onPress:()=>env.actions.open(false)}),ui.button({key:'annotai-init',text:t('project.create'),variant:'secondary',onPress:()=>env.actions.open(true)})]),
+        ui.button({key:'annotai-example',text:t('example.open'),variant:'ghost',onPress:()=>env.actions.openExample()}),
+        ...(s.project.phase==='error'?[text(ui,s.project.message,{color:'status-warning',wrap:true})]:[]),
+        ...(s.project.phase==='loading'?[text(ui,t('loading'))]:[]),
+    ]);
+    return ui.frame({key:'annotai-workbench',w:'full',h:'full',clip:true,fill:'bg-base'},[
+        require('./components/toolbar').render(ui,env,layout,transform),
+        ui.frame({key:'annotai-viewport',w:bounds.width,h:bounds.height,pin:{left:14,top:48},clip:7,radius:7,border:'border-weak',borderWidth:1,focusable:true,fill:'#111111',keys:['Escape','Delete','Home','ArrowLeft','ArrowRight','v','h','r','e','0','mod+z'],onKey:e=>env.actions.key(e)},[
             ...(ready?[
-                // Both layers share the raw transform. Host decoded preview dimensions never redefine source axes.
-                ui.surface({image:s.image.handle,w:s.image.record.raw_width*transform.scale,h:s.image.record.raw_height*transform.scale,pin:{left:transform.x,top:transform.y},fit:'fill',label:s.image.record.source_path}),
-                ui.canvas({key:'annotai-box-canvas',w:bounds.width,h:bounds.height,pin:{left:0,top:0},viewBox:[bounds.width,bounds.height],shapes:canvas.geometry(s.image.objects,s.interaction,transform),label:'Source-coordinate box editor',onPointerDown:e=>env.actions.pointer('down',e,transform),onPointerMove:e=>env.actions.pointer('move',e,transform),onPointerUp:e=>env.actions.pointer('up',e,transform),onScroll:e=>zoom(e.dy>0?.9:1.1,e.x,e.y)}),
-            ]:[ui.text(s.image.message || (s.image.phase==='ready'?decoded.error || decoded.status:'Select an indexed image — '+s.image.phase),{pad:16,wrap:true})]),
+                ui.surface({image:s.image.handle,w:record.raw_width*transform.scale,h:record.raw_height*transform.scale,pin:{left:transform.x,top:transform.y},fit:'fill',label:record.source_path}),
+                ui.canvas({key:'annotai-box-canvas',w:bounds.width,h:bounds.height,pin:{left:0,top:0},viewBox:[bounds.width,bounds.height],shapes:canvas.geometry(visible,s.interaction,transform,s.categories),label:t('canvas.label'),onPointerDown:e=>env.actions.pointer('down',e,transform),onPointerMove:e=>env.actions.pointer('move',e,transform),onPointerUp:e=>env.actions.pointer('up',e,transform),onScroll:e=>env.actions.editView(()=>{s.transform={mode:'free',...viewport.zoom(transform,e.dy>0?.9:1.1,e.x,e.y)};})},
+                    presentation.labels(visible,s.categories,s.interaction,transform,bounds,t('object.manual')).map(label=>ui.box({key:'label-'+label.object_id,w:label.width,h:19,pin:{left:label.x,top:label.y},px:4,radius:2,fill:label.color,onPress:()=>env.actions.selectObject(label.object_id),label:label.text},[text(ui,label.text,{size:11,color:'#101818',truncate:true})]))),
+            ]:[ui.col({w:'full',h:'full',align:'center',justify:'center',gap:12,pad:28},[
+                text(ui,s.image.message||(s.image.phase==='empty'?t('image.choose'):t('loading')),{wrap:true}),
+                ...(s.gallery.length?[]:[ui.button({key:'annotai-index',text:t('image.add'),onPress:()=>env.actions.index()})]),
+            ])]),
+            ...(s.save.phase==='error'?[ui.row({key:'annotai-save-error',pin:{bottom:12,left:12,right:12},pad:10,gap:8,align:'center',radius:6,fill:'surface-2',border:'status-warning'},[
+                text(ui,t('save.error'),{grow:1,color:'status-warning'}),ui.button({key:'annotai-retry',text:t('retry'),size:'small',onPress:()=>env.actions.retry()}),ui.button({key:'annotai-cancel',text:t('cancel.draft'),size:'small',onPress:()=>env.actions.cancel()}),
+            ])]:[]),
+            ...(s.sourceUpdate?[ui.box({pin:{top:10,left:10,right:10},pad:9,radius:5,fill:'surface-2'},[text(ui,t('source.changed'),{color:'status-warning',wrap:true})])]:[]),
         ]),
-        ui.text(ready?'Raw '+s.image.record.raw_width+'×'+s.image.record.raw_height+' / decoded '+decoded.width+'×'+decoded.height+' · '+Math.round(transform.scale*100)+'% · pointer '+(pointer?pointer.x.toFixed(2)+', '+pointer.y.toFixed(2):'—'):'No editable raw-coordinate source available.',{size:11,color:'text-weak'}),
-        ui.text(s.image.record?s.image.record.source_path:'',{key:'annotai-source-path',size:10,color:'text-weak',truncate:true}),
-        ui.row({gap:4,wrap:true},thumbs),
-        ...(!busy?[ui.row({gap:4},[button('First page','annotai-first',()=>env.actions.gallery()),...(s.cursor?[button('Next 8','annotai-next',()=>env.actions.gallery(s.cursor))]:[])])]:[]),
-        ...(s.history.length?[ui.row({gap:4},[button('Select history target…','annotai-undo',async()=>{
-            const id=s.generation;
-            const value=await env.Dialog.SelectAsync({title:'Undo exactly one history target (later same-object changes may refuse)',options:s.history.map(h=>({value:h.revision+':'+h.ordinal,label:'r'+h.revision+':'+h.ordinal+' '+h.actor+' '+h.object_id.slice(0,8)+' · '+(h.committed_at_utc||'Unknown time')}))});
-            if(value && id===s.generation){const target=s.history.find(h=>h.revision+':'+h.ordinal===value);if(target)env.actions.undo(target);}
-        }),ui.text(s.history.length+' history entries',{size:11})])]:[]),
-        ui.text(s.message || 'Draw / select-move / corner resize. Escape cancels; release saves once. Canvas-only Delete, Home, ←/→. No models. Edits do not assert review.',{size:11,color:'text-weak',wrap:true}),
+        ui.row({key:'annotai-readout',pin:{left:0,top:layout.readout.y},w:layout.width,h:42,px:18,gap:10,align:'center',clip:true},[
+            text(ui,record?record.source_path.split(/[\\/]/).pop():t('image.none'),{size:12,color:'text-strong',maxW:layout.compact?100:210,truncate:true,help:record&&record.source_path}),
+            text(ui,index<0?'—':String((s.galleryOffset||0)+index+1).padStart(2,'0')+(s.browser?' / '+(s.browser.phase==='complete'?(s.browser.base||0)+s.browser.records.length:'…'):s.cursor?' / …':' / '+s.gallery.length),{size:11,mono:true}),
+            ...(s.externalUpdate&&s.externalUpdate.issues?[text(ui,t('conflicts'),{color:'status-warning'})]:[]),
+            ui.box({grow:1}),
+            ...(selected?[
+                ui.box({w:7,h:7,radius:3,fill:presentation.describe(selected,s.categories).color}),
+                ui.row({key:'annotai-selected-category',gap:3,onPress:()=>env.actions.chooseCategory(true),focusable:true,label:t('category.change')},[text(ui,presentation.describe(selected,s.categories).name,{color:'text-strong',truncate:true,maxW:100}),require('./icons').render(ui,'chevron','text-weak',11)]),
+                ...(!layout.compact?[text(ui,Math.round((s.interaction.bbox||selected.bbox)[2])+' × '+Math.round((s.interaction.bbox||selected.bbox)[3]),{mono:true,size:11})]:[]),
+                control.button(ui,'annotai-delete','trash',t('object.delete'),()=>env.actions.deleteSelected(),{disabled:busy}),
+            ]:[]),
+            text(ui,t('save.'+s.save.phase),{size:11,color:s.save.phase==='error'?'status-warning':'text-weak'}),
+        ]),
+        require('./components/filmstrip').render(ui,env,layout),
+        ui.row({key:'annotai-taskbar',pin:{left:0,top:layout.footer.y},w:layout.width,h:43,px:18,gap:9,align:'center',clip:true},[
+            require('./icons').render(ui,s.follow&&s.follow.phase==='following'&&s.follow.latest?'focus':'check','text-weak',13),
+            text(ui,t(s.follow&&s.follow.phase==='following'&&s.follow.latest?'following':s.lastSaved?'save.saved':'task.idle'),{size:11}),
+            ...(s.lastSaved?[text(ui,'r'+s.lastSaved.revision,{size:10,mono:true})]:[]),
+            ui.box({grow:1}),
+            ...(s.message&&s.message!=='Project opened. Editing is not a review/quality assertion.'?[control.button(ui,'annotai-message','warning',s.message,()=>env.actions.details(),{text:t('details')})]:[]),
+            ...(s.agentIssue?[control.button(ui,'annotai-agent-issue','warning',t('conflict.detail'),()=>env.actions.details(),{text:t('conflicts')})]:[]),
+            control.button(ui,'annotai-export','export',t('export'),()=>env.actions.export(),{text:layout.compact?undefined:t('export'),disabled:busy}),
+        ]),
+        ...(s.inspector==='open'?[require('./components/inspector').render(ui,env,layout)]:[]),
     ]);
 };

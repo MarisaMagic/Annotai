@@ -1,7 +1,7 @@
 id = "annotai"
-name = "Annotai box editor"
-version = "0.1.0"
+name = "Annotai annotation workbench"
+version = "0.2.0"
 contract = "1.22"
-description = "Opt-in persistent source-coordinate box editor"
+description = "Native image annotation workbench with protected autosave"
 entry = "init.js"
 capabilities = ["process"]
