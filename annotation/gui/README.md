@@ -12,10 +12,14 @@ The only executable selected by the GUI is the controlled absolute
 `--annotai-core` launch argument, accessed through the pinned host's `App.Arg`.
 Do not take the executable, process arguments or actor from model data.
 
-Open **Annotation: Open box editor** from the command palette. **Initialize**
-explicitly creates a project in an existing image root; **Open project** never
-initializes a browsed location. The second prompt selects the management
-directory (blank `.annotai`, relative or absolute alternate supported).
+Use the native **Add/Open project** flow. The draft page's **Start annotating this
+project** creates an empty same-directory session without submitting a prompt or
+calling a model; nonempty draft text is retained and refused. Existing sessions
+use **Annotation: Open box editor** or the side-panel launcher. The panel opens
+only its real session workspace: existing data auto-loads; missing data requires
+explicit **Enable annotations in this project**. No independent root/management
+prompts. Alternate management is an explicit advanced setting shared with Agent
+bindings and persisted per server/workspace; it never changes workspace root.
 No labels, categories or images are guessed. Native **Add images…** selects an
 explicit batch ≤200; **Paths…** accepts explicit newline-separated paths.
 Only the eight-image window has decoded thumbnails. Continuous previous/next

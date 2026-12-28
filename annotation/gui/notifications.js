@@ -6,8 +6,14 @@ exports.deliver = async function (environments, fixed, image, result, operation)
     for (const env of environments) {
         const route = env.route;
         const project = env.state.project;
-        if (!route || route.serverId !== fixed.serverId || route.sessionId !== fixed.targetId || project.phase !== 'ready') continue;
+        if (!route || route.serverId !== fixed.serverId || route.sessionId !== fixed.targetId) continue;
         const info = project.info;
+        if(['project.open','project.create'].includes(operation)){
+            if(project.phase==='ready'&&info.project_id===fixed.projectId&&require('./project_path').equal(info.management_directory,fixed.management))continue;
+            if(require('./project_path').equal(project.workspace_root||info&&info.workspace_root||route.directory,fixed.root)&&env.actions.projectChanged)work.push(env.actions.projectChanged(true));
+            continue;
+        }
+        if(project.phase!=='ready')continue;
         if (info.project_id !== fixed.projectId || info.workspace_root !== fixed.root || info.management_directory !== fixed.management) continue;
         if (operation === 'images.index') {
             // A reindex keeps stable image IDs but may replace or remove the source token.

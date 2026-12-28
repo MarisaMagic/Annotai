@@ -33,12 +33,12 @@ await check('explicit schemas use unique names and never accept caller or actor 
     assert.deepEqual(specs.map(s=>s.name),['annotai_query','annotai_view','annotai_apply','annotai_dataset']);
     for(const s of specs){assert.equal(s.inputSchema.additionalProperties,false);assert.equal('actor' in s.inputSchema.properties,false);assert.equal('sessionId' in s.inputSchema.properties,false);}
 });
-function runtimeFixture(){
+function runtimeFixture(preferences){
     let active='D:/data';const calls=[],pending=[];
     const session={id:'caller',serverId:'private',directory:'D:/data'};
     const services={Sessions:{List:()=>[{...session}]},Servers:{Endpoint:()=>({url:'http://127.0.0.1:28994',sameMachine:true})},Server:{IsLive:()=>true,CanWrite:()=>true}};
     const bridge={async call(op,payload,id){calls.push({op,payload,id});if(op==='project.resolve')return {workspace_root:payload.workspace_root,management_directory:payload.management_directory||payload.workspace_root+'/.annotai'};if(op==='project.open'||op==='project.create')return {project_id:'p',workspace_root:payload.workspace_root,management_directory:payload.management_directory,revision:1};if(op==='annotations.apply')return await new Promise(resolve=>pending.push(resolve));return {project_id:id,images:[],next_cursor:null};}};
-    const notifications=[];return {api:tools.create(services,bridge,'http://127.0.0.1:28994',(...a)=>notifications.push(a)),calls,pending,session,notifications,context:{sessionId:'caller',targetSessionId:'caller',directory:'D:/data'}};
+    const notifications=[];return {api:tools.create(services,bridge,'http://127.0.0.1:28994',(...a)=>notifications.push(a),preferences),calls,pending,session,notifications,context:{sessionId:'caller',targetSessionId:'caller',directory:'D:/data'}};
 }
 await check('real runtime fixes caller/project across await and rejects uninitialized calls',async()=>{
     const f=runtimeFixture();await assert.rejects(()=>f.api.query({kind:'images'},f.context));
@@ -68,7 +68,7 @@ await check('rebinding during await cannot signal old completion into new projec
     for(let n=0;n<20&&!f.pending.length;n++)await Promise.resolve();
     await f.api.dataset({action:'open',management_directory:'D:/alternate'},f.context);
     f.pending[0]({project_id:'p',submission_id:'s',status:'changed'});await work;
-    assert.equal(f.notifications.length,0);
+    assert.equal(f.notifications.filter(n=>n[3]==='annotations.apply').length,0);
 });
 await check('malformed dataset initialization rejects supplied values before any host or core call',async()=>{
     const invalid=[];
@@ -99,6 +99,28 @@ await check('Agent bridge optional project identity omits only explicit absence'
     for(const absent of [undefined,null])assert.equal('project_id' in JSON.parse(b.spec('D:/core.exe','project.open',{},absent,'r').stdin),false);
     for(const invalid of [false,0,'',[],{}])assert.throws(()=>b.spec('D:/core.exe','project.create',{},invalid,'r'));
     assert.equal(JSON.parse(b.spec('D:/core.exe','project.open',{},'p','r').stdin).project_id,'p');
+});
+await check('Agent open follows shared native workspace management and stale settings block existing binding',async()=>{
+    let management='D:/shared-management';
+    const preferences={get:()=>management,check(){},set(_s,_r,value){management=value;}};
+    const f=runtimeFixture(preferences);await f.api.dataset({action:'open'},f.context);
+    assert.equal(f.calls.at(-1).payload.management_directory,'D:/shared-management');
+    management='D:/changed-by-human';await assert.rejects(()=>f.api.query({kind:'images'},f.context),/management|binding|selection/i);
+});
+await check('Agent cannot change shared management while retained Human draft owns workspace',async()=>{
+    const f=runtimeFixture({get:()=> 'D:/shared',check(){throw Error('pending Human draft');},set(){throw Error('should not save');}});
+    await assert.rejects(()=>f.api.dataset({action:'open',management_directory:'D:/other'},f.context),/pending Human draft/);
+    assert(!f.calls.some(c=>c.op==='project.open'));
+});
+await check('selection changed during Agent resolve prevents creating old project location',async()=>{
+    let management=null,resolve;const calls=[];
+    const preferences={get:()=>management,check(){},set(){throw Error('must not save');}};
+    const services={Sessions:{List:()=>[{id:'caller',serverId:'private',directory:'D:/data'}]},Servers:{Endpoint:()=>({url:'http://127.0.0.1:28994',sameMachine:true})},Server:{IsLive:()=>true,CanWrite:()=>true}};
+    const bridge={call(op,p){calls.push(op);if(calls.length===1)return new Promise(r=>{resolve=r;});return Promise.resolve(op==='project.resolve'?{workspace_root:p.workspace_root,management_directory:p.management_directory||'D:/data/.annotai'}:{project_id:'p',workspace_root:'D:/data',management_directory:'D:/data/.annotai'});}};
+    const api=tools.create(services,bridge,'http://127.0.0.1:28994',null,preferences);
+    const pending=api.dataset({action:'create'},{sessionId:'caller',targetSessionId:'caller',directory:'D:/data'});
+    management='D:/alternate';resolve({workspace_root:'D:/data',management_directory:'D:/data/.annotai'});
+    await assert.rejects(()=>pending,/selection|management/);assert(!calls.includes('project.create'));
 });
 console.log('GUI tools: '+checks+' checks passed, '+failures+' failed');
 if(failures)process.exitCode=1;

@@ -32,5 +32,8 @@
   "task.idle":"本地标注 · 自动保存","export":"导出 COCO","export.scope":"将当前图片窗口导出到新目录（不覆盖）",
   "pending.resolve":"请先解决当前保存（重试或取消修改）。","export.finish":"请先完成或取消当前编辑，再导出已保存标注。","example.missing":"请先运行 scripts/annotation-example.ps1 准备本地示例。",
   "browse.partial":"后面还有图片","browse.limit":"导航历史已达上限，请重新打开项目继续。","browse.refresh.required":"图片段已变化，请重新打开项目更新导航；当前图片和编辑已保留。","conflict.detail":"Agent 提交存在问题，请查看历史与工具结果。编辑不代表质量已确认。",
-  "source.unknown":"源图片不可用","preview.failed":"无法载入图片预览","project.opened":"项目已打开。编辑不代表已经复核或质量合格。"
+  "source.unknown":"源图片不可用","preview.failed":"无法载入图片预览","project.opened":"项目已打开。编辑不代表已经复核或质量合格。",
+  "workspace.add":"添加或打开项目","workspace.start":"开始标注当前项目","workspace.enable":"在当前项目启用标注","workspace.enable.help":"当前项目尚未启用标注。点击后创建标注数据，不改动原图。",
+  "workspace.current.help":"标注使用当前会话所属项目，不需要另选项目文件夹。","workspace.required":"请先添加原生项目并打开会话。","workspace.mismatch":"标注工作区必须与当前会话项目一致。","workspace.unavailable":"标注仅支持已授权的本机 Annotai 项目；若编辑器缓存被未解决的修改占满，请先回到原会话解决。",
+  "workspace.advanced":"高级标注存储设置…","workspace.management":"标注数据管理目录（留空使用当前项目 .annotai，不改变项目工作区）","workspace.draft.text":"已保留草稿文字，请先发送或保存草稿，再在该会话打开标注；没有提交任何内容。","workspace.offline":"请先连接已授权的私有项目服务，再开始标注。","workspace.start.error":"未能创建项目标注会话，可重试；不会提交模型请求。","workspace.start.limit":"未解决的标注会话创建已达上限，请先处理原草稿中的未知结果。"
 }

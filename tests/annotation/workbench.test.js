@@ -116,4 +116,13 @@ test('real panel only passes pinned native contract props to host constructors',
         if(n.props[key]!==undefined)assert(allowed.get(n.kind).has(key),n.kind+'.'+key+' is not a native prop');
     }
 });
+test('missing annotations offers enable-current-project rather than a second workspace picker',()=>{
+    const s=state.initial();s.project={phase:'missing',workspace_root:'D:/current-project'};
+    const all=nodes(render(s));assert(all.some(n=>n.props.key==='annotai-enable'));
+    assert(!all.some(n=>['annotai-open','annotai-init'].includes(n.props.key)));
+});
+test('advanced storage failure stays visible on missing project page',()=>{
+    const s=state.initial();s.project={phase:'missing',workspace_root:'D:/current-project'};s.message='Cannot use the requested management location';
+    assert(nodes(render(s)).some(n=>n.props===s.message));
+});
 console.log('Workbench: '+checks+' checks passed');

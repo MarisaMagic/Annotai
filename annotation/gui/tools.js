@@ -101,11 +101,13 @@ exports.specs=runtime=>[
     {name:'annotai_apply',description:'Default-Agent small box edits, undo, or one explicit core FileBatch JSON file (≤1 MiB). Human protection remains authoritative. Stable submission ID mandatory inline. Unknown timeout: query submission, never blindly duplicate. No long inference here.',inputSchema:schema({mode:{enum:['changes','file','undo']},project_id:string,submission_id:string,image_id:string,content_version:string,operations:{type:'array',maxItems:200,items:change},path:string,revision:{type:'integer',minimum:0},ordinal:{type:'integer',minimum:0}},['mode','project_id']),call:(a,c)=>runtime.apply(a,c)},
     {name:'annotai_dataset',description:'Explicit create/open caller-workspace project; index selected paths, create/rename classes, inspect COCO manifest, import with explicit bindings, export selected IDs to a NEW directory, or check project. inspect_coco supplies paths/external IDs for ordinary index/classes preparation; import rereads authoritative original COCO. No scans or overwrite.',inputSchema:schema({action:{enum:['create','open','check','index','classes','inspect_coco','import_coco','export_coco']},project_id:string,management_directory:string,options:datasetOptions},['action']),call:(a,c)=>runtime.dataset(a,c)},
 ];
-exports.create = function (services, bridge, launch, notify) {
+exports.create = function (services, bridge, launch, notify, preferences) {
     const bindings = new Map();
     const opening = new Map();
     let generation = 0;
     const key = host => [host.caller.serverId, host.caller.id, path(host.caller.directory)].join('|');
+    const selected = actual => preferences?preferences.get(actual.caller.serverId,actual.caller.directory):null;
+    const selectionMatches=(actual,binding)=>!preferences||equalPath(selected(actual),binding.preference);
     function host(context) {
         const sessions = services.Sessions.List({ server: '*' });
         const callers = sessions.filter(session => session.id === context.sessionId);
@@ -130,22 +132,23 @@ exports.create = function (services, bridge, launch, notify) {
     async function capture(context) {
         const actual = host(context);
         const binding = bindings.get(key(actual));
+        if(binding&&!selectionMatches(actual,binding))throw Error('Workspace management selection changed; reopen the annotation project binding.');
         // Validate endpoint/session before any filesystem/core read.
         exports.validateContext({ ...actual, canonical: binding, binding });
         const location = await canonical(actual, binding.management_directory);
         const fixed = exports.validateContext({ ...actual, canonical: location, binding });
-        if (bindings.get(key(actual)) !== binding) throw new Error('Project binding changed during initialization.');
+        if (bindings.get(key(actual)) !== binding||!selectionMatches(actual,binding)) throw new Error('Project binding or management selection changed during initialization.');
         return { fixed, binding, bindingKey: key(actual) };
     }
     function call(captured, operation, payload) {
-        if (bindings.get(captured.bindingKey) !== captured.binding) throw new Error('Stale project binding; open/query the explicit project again.');
+        if (bindings.get(captured.bindingKey) !== captured.binding||preferences&&!equalPath(preferences.get(captured.fixed.serverId,captured.binding.preferenceDirectory),captured.binding.preference)) throw new Error('Stale project binding or management selection; open/query the explicit project again.');
         return bridge.call(operation, {
             ...payload, workspace_root: captured.fixed.root, management_directory: captured.fixed.management,
         }, captured.fixed.projectId);
     }
     function finish(captured, result, image, operation) {
         // Commit result belongs to captured context even if GUI/session changed. Refresh never follows it.
-        if (notify && bindings.get(captured.bindingKey) === captured.binding) notify(captured.fixed, image, result, operation);
+        if (notify && bindings.get(captured.bindingKey) === captured.binding&&(!preferences||equalPath(preferences.get(captured.fixed.serverId,captured.binding.preferenceDirectory),captured.binding.preference))) notify(captured.fixed, image, result, operation);
         return exports.boundedResult(result);
     }
     const api = {
@@ -194,6 +197,9 @@ exports.create = function (services, bridge, launch, notify) {
             const options = datasetInput(args);
             if (['open', 'create'].includes(args.action)) {
                 const actual = host(context);
+                const before=selected(actual);
+                const management=args.management_directory===undefined?before:args.management_directory;
+                if(preferences)preferences.check(actual.caller.serverId,actual.caller.directory,management);
                 const bindingKey = key(actual);
                 if (opening.has(bindingKey)) throw new Error('Project binding initialization already in progress.');
                 if (bindings.size + opening.size >= 3 && !bindings.has(bindingKey)) throw new Error('Three tool session bindings retained; reopen an existing session or restart the plugin.');
@@ -201,13 +207,20 @@ exports.create = function (services, bridge, launch, notify) {
                 opening.set(bindingKey, ticket);
                 let result, location;
                 try {
-                    location = await canonicalAfterHost(actual, args.management_directory);
+                    location = await canonicalAfterHost(actual, management===null?undefined:management);
+                    if(preferences&&!equalPath(selected(actual),before))throw Error('Workspace management selection changed before project dispatch.');
+                    if(preferences)preferences.check(actual.caller.serverId,actual.caller.directory,management);
                     result = await bridge.call('project.' + args.action, location, args.project_id);
                 } finally {
                     if (opening.get(bindingKey) === ticket) opening.delete(bindingKey);
                 }
                 if (!equalPath(result.workspace_root, location.workspace_root) || !equalPath(result.management_directory, location.management_directory)) throw new Error('Canonical project mismatch.');
-                bindings.set(bindingKey, Object.freeze({ ...result, generation: ++generation }));
+                if(preferences){
+                    if(!equalPath(selected(actual),before))throw Error('Workspace management selection changed while opening.');
+                    preferences.set(actual.caller.serverId,actual.caller.directory,management===null?null:result.management_directory);
+                }
+                bindings.set(bindingKey, Object.freeze({ ...result,preferenceDirectory:actual.caller.directory,preference:selected(actual),generation: ++generation }));
+                if(notify)notify({callerId:actual.caller.id,targetId:actual.target.id,serverId:actual.caller.serverId,root:result.workspace_root,management:result.management_directory,projectId:result.project_id},null,result,'project.'+args.action);
                 return result;
             }
             const captured = await capture(context);

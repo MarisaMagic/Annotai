@@ -10,7 +10,12 @@ exports.create = function (env) {
     const current = id => state().lifecycle!=='disposed' && model.matches(identity(), id);
     const project = () => state().project.info;
     const location = () => ({ workspace_root: project().workspace_root, management_directory: project().management_directory });
-    const call = (op, payload, info = project()) => env.bridge.call(op, { workspace_root: info.workspace_root, management_directory: info.management_directory, ...payload }, info.project_id);
+    const call = (op, payload, info = project()) => {
+        if(env.canWrite&&!env.canWrite())throw Error('Annotation project is read-only or unavailable.');
+        const retained=state().save.info===info&&model.saveBlocked(state().save);
+        if(env.preferences&&env.route&&!retained&&!require('./project_path').equal(env.preferences.get(env.route.serverId,env.route.directory),state().project.preference))throw Error('Workspace management selection changed; reload annotations before continuing.');
+        return env.bridge.call(op,{workspace_root:info.workspace_root,management_directory:info.management_directory,...payload},info.project_id);
+    };
     const message = error => { state().message = String(error.message || error); fire(); };
     const blocked = () => model.saveBlocked(state().save);
     const t = key => require('./strings').text(env,key);
@@ -114,26 +119,38 @@ exports.create = function (env) {
         } catch (error) { if (current(id)) { state().image = { phase: 'error', record, message: String(error.message) }; fire(); } }
     }
     async function open(create, chosen) {
-        if (blocked()) { message(t('pending.resolve')); return; }
-        const valid=viewRequest('open');
-        const root = chosen ? chosen.workspace_root : await env.Dialog.PromptAsync({ title: t(create?'project.create.prompt':'project.open.prompt'), initial: env.Composer.Directory() });
-        if (!root || !valid()) return;
-        const management = chosen ? chosen.management_directory||'' : await env.Dialog.PromptAsync({ title: t('project.management.prompt'), initial: '' });
-        if (management === null || management === undefined || !valid()) return;
+        if(env.canWrite&&!env.canWrite()){message(t('workspace.offline'));return;}
+        if (blocked()||state().interaction.phase!=='idle') { message(t('pending.resolve')); return; }
+        const route=env.route&&{...env.route};
+        if(!route||!route.serverId||!route.sessionId||!route.directory){state().project={phase:'error',message:t('workspace.required')};fire();return;}
+        if(chosen&&!require('./project_path').equal(chosen.workspace_root,route.directory)){state().project={phase:'error',message:t('workspace.mismatch')};fire();return;}
+        const root=route.directory;
+        const management=env.preferences?env.preferences.get(route.serverId,root):null;
         model.touch(state());
         state().generation++; const generation = state().generation;
-        env.selected.clear(); env.thumbnails.clear(); state().project = { phase: 'loading' }; state().image = { phase: 'empty' }; state().gallery = []; state().categories = []; state().history = []; state().save = { phase: 'idle' }; state().externalUpdate=null; state().sourceUpdate=null; state().sourceRevision=0; state().pendingRefresh=null; fire();
+        const sameRoute=()=>state().lifecycle!=='disposed'&&state().generation===generation&&env.route&&['serverId','sessionId','directory'].every(k=>env.route[k]===route[k]);
+        const valid=()=>sameRoute()&&(!env.preferences||require('./project_path').equal(env.preferences.get(route.serverId,root),management))&&(!env.canWrite||env.canWrite());
+        const opening={phase:'loading',preference:management};
+        env.selected.clear(); env.thumbnails.clear(); state().project=opening; state().image = { phase: 'empty' }; state().gallery = []; state().categories = []; state().history = []; state().save = { phase: 'idle' }; state().externalUpdate=null; state().sourceUpdate=null; state().sourceRevision=0; state().pendingRefresh=null; fire();
         try {
-            const info = await env.bridge.call(create ? 'project.create' : 'project.open', { workspace_root: root, management_directory: management || null });
-            if (generation !== state().generation) return;
-            state().project = { phase: 'ready', info, key: [info.workspace_root,info.management_directory,info.project_id].join('|') };
+            const resolved=await env.bridge.call('project.resolve',{workspace_root:root,management_directory:management||null});
+            if(!valid())return;
+            const info = await env.bridge.call(create ? 'project.create' : 'project.open',resolved);
+            if (!valid()) return;
+            if(!require('./project_path').equal(info.workspace_root,resolved.workspace_root)||!require('./project_path').equal(info.management_directory,resolved.management_directory))throw Error(t('workspace.mismatch'));
+            state().project = { phase: 'ready', info,preference:management,key: [info.workspace_root,info.management_directory,info.project_id].join('|') };
             state().revision = info.revision; state().message = ''; fire();
             state().galleryOffset=0;state().galleryTrail=[];
             state().browser=null;state().browserEventRevision=0;state().agentIssue=null;
             state().follow={phase:'following',latest:null};state().lastSaved=null;state().visibility={phase:'visible',hidden:[]};
-            await categories(); if (generation === state().generation) await api.browse();
-            if(generation===state().generation&&state().gallery[0])await select(state().gallery[0],true);
-        } catch (error) { if (generation === state().generation) { state().project = { phase: 'error', message: String(error.message) }; fire(); } }
+            await categories(); if (valid()) await api.browse();
+            if(valid()&&state().gallery[0])await select(state().gallery[0],true);
+        } catch (error) { if (valid()) { state().project = { phase: !create&&/^project_not_found(?=:|$)/.test(error.message)?'missing':'error', message: String(error.message),workspace_root:root,management_directory:management,preference:management }; fire(); } }
+        finally{
+            if(sameRoute()&&state().project===opening){state().project={phase:'uninitialized',preference:management};fire();}
+            if(sameRoute()&&env.preferences&&!require('./project_path').equal(env.preferences.get(route.serverId,root),management))state().projectSync={phase:'pending'};
+            if(sameRoute())await api.syncProject();
+        }
     }
     async function save(pending, retry) {
         const attempt={...pending,phase:'submitting'};
@@ -232,6 +249,7 @@ exports.create = function (env) {
         }
     }
     async function settle() {
+        if(await api.syncProject())return;
         await reconcileSource();
         await api.consumeFollow();
         const pending=state().pendingRefresh;
@@ -250,6 +268,15 @@ exports.create = function (env) {
     }
     const api = {
         open, select, categories, gallery,
+        async projectChanged(force=false){
+            if(!env.preferences||!env.route)return;
+            if(!force&&require('./project_path').equal(env.preferences.get(env.route.serverId,env.route.directory),state().project.preference))return;
+            state().projectSync={phase:'pending'};fire();return api.syncProject();
+        },
+        async syncProject(){
+            if(!state().projectSync||state().projectSync.phase!=='pending'||blocked()||state().interaction.phase!=='idle'||['loading','scheduled'].includes(state().project.phase))return false;
+            state().projectSync={phase:'idle'};await open(false);return true;
+        },
         takeover() { state().follow=require('./follow').step(state().follow,{type:'manual'}); },
         async agentResult(affected,result) {
             const image=affected[affected.length-1];

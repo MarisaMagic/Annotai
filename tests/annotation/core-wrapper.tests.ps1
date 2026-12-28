@@ -23,7 +23,7 @@ function Invoke-Wrapper([string[]]$Arguments) {
 }
 # Break caught: reporting missing GUI tests as a green test run.
 $gui = Invoke-Wrapper @('-Action','TestGui')
-if ($gui.Code -ne 0 -or $gui.Out -notmatch 'GUI interaction:' -or $gui.Out -notmatch 'GUI bridge:' -or $gui.Out -notmatch 'GUI recovery: 60/60 checks passed' -or $gui.Out -notmatch 'GUI tools: 10 checks passed, 0 failed' -or $gui.Out -notmatch 'Workbench:' -or $gui.Out -notmatch 'Navigation:' -or $gui.Out -notmatch 'Follow:' -or $gui.Out -notmatch 'Localization:' -or $gui.Out -match 'Example:') { throw "FAIL: TestGui must execute portable production GUI checks without requiring ignored local example assets (exit $($gui.Code)): $($gui.Out)$($gui.Err)" }
+if ($gui.Code -ne 0 -or $gui.Out -notmatch 'GUI interaction:' -or $gui.Out -notmatch 'GUI bridge:' -or $gui.Out -notmatch 'GUI recovery: 60/60 checks passed' -or $gui.Out -notmatch 'GUI tools: \d+ checks passed, 0 failed' -or $gui.Out -notmatch 'Workbench:' -or $gui.Out -notmatch 'Navigation:' -or $gui.Out -notmatch 'Follow:' -or $gui.Out -notmatch 'Localization:' -or $gui.Out -notmatch 'Project entry:' -or $gui.Out -match 'Example:') { throw "FAIL: TestGui must execute portable production GUI checks including project entry, without requiring ignored local example assets (exit $($gui.Code)): $($gui.Out)$($gui.Err)" }
 Write-Host 'PASS: TestGui executes current production GUI modules, not zero tests'
 # Break caught: ambient cwd or target-dir selecting a different core binary.
 $build = Invoke-Wrapper @('-Action','Build')

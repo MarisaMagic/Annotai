@@ -22,11 +22,14 @@ exports.render = function (env, view, props) {
     const text=control.text;
     if(s.project.phase!=='ready')return ui.col({key:'annotai-welcome',w:'full',h:'full',align:'center',justify:'center',gap:18,pad:32},[
         require('./icons').render(ui,'image','text-weak',34),
-        text(ui,t('welcome.title'),{size:20,color:'text-strong',weight:'semibold'}),text(ui,t('welcome.subtitle'),{wrap:true,align:'center'}),
-        ui.row({gap:10},[ui.button({key:'annotai-open',text:t('project.open'),onPress:()=>env.actions.open(false)}),ui.button({key:'annotai-init',text:t('project.create'),variant:'secondary',onPress:()=>env.actions.open(true)})]),
-        ui.button({key:'annotai-example',text:t('example.open'),variant:'ghost',onPress:()=>env.actions.openExample()}),
+        text(ui,t('welcome.title'),{size:20,color:'text-strong',weight:'semibold'}),
+        text(ui,t(s.project.phase==='missing'?'workspace.enable.help':'workspace.current.help'),{wrap:true,align:'center'}),
+        ...(s.project.phase==='missing'?[ui.button({key:'annotai-enable',text:t('workspace.enable'),onPress:()=>env.actions.open(true)})]:[]),
+        ...(s.project.phase==='error'?[ui.button({key:'annotai-reopen',text:t('retry'),onPress:()=>env.actions.open(false)})]:[]),
+        ...(['missing','error'].includes(s.project.phase)?[ui.button({key:'annotai-management',text:t('workspace.advanced'),variant:'ghost',onPress:()=>env.actions.managementSettings()})]:[]),
         ...(s.project.phase==='error'?[text(ui,s.project.message,{color:'status-warning',wrap:true})]:[]),
-        ...(s.project.phase==='loading'?[text(ui,t('loading'))]:[]),
+        ...(s.message?[text(ui,s.message,{color:'status-warning',wrap:true})]:[]),
+        ...(['uninitialized','scheduled','loading'].includes(s.project.phase)?[text(ui,t('loading'))]:[]),
     ]);
     return ui.frame({key:'annotai-workbench',w:'full',h:'full',clip:true,fill:'bg-base'},[
         require('./components/toolbar').render(ui,env,layout,transform),

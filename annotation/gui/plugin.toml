@@ -4,4 +4,7 @@ version = "0.2.0"
 contract = "1.22"
 description = "Native image annotation workbench with protected autosave"
 entry = "init.js"
-capabilities = ["process"]
+capabilities = ["process","server-write"]
+
+[[stores]]
+name = "workspaces"

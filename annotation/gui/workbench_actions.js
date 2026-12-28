@@ -31,16 +31,17 @@ exports.create=function(env,api){
         async projectMenu(){
             const id=model.identity(state());
             const value=await menu('annotai-project-menu',[
-                {id:'open',title:t('project.open'),icon:'folder'},{id:'create',title:t('project.create'),icon:'plus'},
+                {id:'native-project',title:t('workspace.add'),icon:'folder'},
                 {id:'index',title:t('image.add'),icon:'plus'},{id:'paths',title:t('image.paths')},
                 {id:'refresh',title:t('refresh'),icon:'refresh'},{id:'category',title:t('category.new')},
                 {id:'history',title:t('history')},{id:'export',title:t('export')},{id:'details',title:t('project.info')},
                 ...(state().project.info.schema_version<4?[{id:'upgrade',title:t('project.upgrade')}]:[]),
                 {id:'pan',title:t('tool.pan')},{id:'visibility',title:t('visibility')},{id:'undo',title:t('undo')},
                 {id:'follow',title:t('follow')},
+                {id:'managementSettings',title:t('workspace.advanced')},
             ]);
             if(!value||!model.matches(model.identity(state()),id)||model.saveBlocked(state().save))return;
-            if(value==='open'||value==='create')return api.open(value==='create');
+            if(value==='native-project')return api.addProject();
             if(value==='category')return categories.edit(env,false);
             if(value==='history')return api.showHistory();
             if(value==='paths')return api.indexPaths();
@@ -89,10 +90,30 @@ exports.create=function(env,api){
                 state().project.info=upgraded;fire();
             }catch(error){if(model.matches(model.identity(state()),id)){state().message=String(error.message);fire();}}
         },
+        async managementSettings(){
+            if(!env.route||!env.preferences||!model.canEvict(state()))return;
+            const route={...env.route},id=model.identity(state()),epoch=state().editEpoch;
+            const previous=env.preferences.get(route.serverId,route.directory);
+            const value=await env.Dialog.PromptAsync({title:t('workspace.management'),initial:previous||''});
+            const valid=()=>model.matches(model.identity(state()),id)&&state().editEpoch===epoch&&model.canEvict(state())&&env.route&&['serverId','sessionId','directory'].every(k=>env.route[k]===route[k]);
+            if(value===null||value===undefined||!valid())return;
+            const management=value.trim()||null;
+            try{
+                env.preferences.check(route.serverId,route.directory,management);
+                const resolved=await env.bridge.call('project.resolve',{workspace_root:route.directory,management_directory:management});
+                if(!valid()||env.preferences.get(route.serverId,route.directory)!==previous)return;
+                env.preferences.set(route.serverId,route.directory,management===null?null:resolved.management_directory);
+                await api.open(false);
+            }catch(error){if(valid()){state().message=String(error.message);fire();}}
+        },
+        addProject(){
+            if(model.saveBlocked(state().save)||state().interaction.phase!=='idle')return;
+            if(env.route)env.Layout.OpenProject(env.route.serverId,t('workspace.add'));
+        },
         async openExample(){
             if(!env.exampleRoot){state().message=t('example.missing');fire();return;}
-            await api.open(false,{workspace_root:env.exampleRoot,management_directory:null});
-            if(state().project.phase==='error'){state().project.message=t('example.missing')+'\n'+state().project.message;fire();}
+            if(!env.route||model.saveBlocked(state().save)||state().interaction.phase!=='idle')return;
+            env.Layout.OpenDraft({serverKey:env.route.serverId,directory:env.exampleRoot});
         },
         toggleFollow(){state().follow=require('./follow').step(state().follow,{type:state().follow&&state().follow.phase==='following'?'manual':'resume'});fire();return api.consumeFollow();},
     };
