@@ -63,7 +63,7 @@ exports.create = function (env) {
         if (!result.values.some(c => c.category_id === state().category)) state().category = result.values[0] ? result.values[0].category_id : null;
         fire();
     }
-    async function gallery(cursor = null, external = false, window) {
+    async function gallery(cursor = null, external = false, window, background = false) {
         if (blocked() && !external) return;
         const projectState=state().project;
         const request={phase:'loading',cursor};
@@ -78,8 +78,9 @@ exports.create = function (env) {
         env.thumbnails.clear(); state().thumbnails={};
         for(const record of result.images) state().thumbnails[record.image_id]={phase:record.status==='ready'?'loading':'unavailable'};
         fire();
-        // Serial bounded loads keep fast navigation from starting a whole page of abandoned decodes.
-        for (const record of result.images) {
+        // Foreground pixels must not wait behind an entire thumbnail page. Keep
+        // background work serial and ownership-cancelled between every decode.
+        const load=async()=>{for (const record of result.images) {
             if (!active()) return;
             if (record.status !== 'ready') continue;
             try {
@@ -93,6 +94,13 @@ exports.create = function (env) {
             } catch (error) { if (active()) { state().thumbnails[record.image_id]={phase:'error',message:String(error.message)}; state().message = String(error.message); fire(); } }
         }
         if (active()) state().galleryRequest={phase:'ready',cursor};
+        };
+        // At most one thumbnail decode per editor, including rapid window
+        // replacements. Superseded windows exit before issuing another call.
+        const previous=env.thumbnailWork;
+        const work=(async()=>{if(previous)await previous;if(active())await load();})();
+        env.thumbnailWork=work;
+        if(!background)await work;
     }
     async function select(record, automatic = false) {
         if (blocked()) { message(t('pending.resolve')); return; }
@@ -104,19 +112,26 @@ exports.create = function (env) {
         state().pendingRefresh=null;
         state().sourceUpdate=null;
         state().sourceRevision=0;
-        env.selected.clear(); state().interaction = { phase: 'idle' }; state().transform = { mode: 'fit' }; state().pointer = null;
+        const cacheKey=[state().project.key,record.image_id,record.content_version].join('|');
+        const prior=env.selected.get(cacheKey);
+        if(prior&&env.Images.State&&env.Images.State(prior.handle).status==='failed')env.selected.drop(cacheKey);
+        const cached=env.selected.get(cacheKey);
+        state().interaction = { phase: 'idle' }; state().transform = { mode: 'fit' }; state().pointer = null;
         state().image = { phase: 'loading', record }; state().history = []; fire();
         if (record.status !== 'ready') { state().image = { phase: 'error', record, message: record.reason || 'Source unavailable' }; fire(); return; }
         try {
-            const preview = await call('images.preview',{ image_id: record.image_id, content_version: record.content_version });
+            const preview=cached||await call('images.preview',{image_id:record.image_id,content_version:record.content_version});
+            if(!current(id))return;
+            // Recheck current objects/source AFTER preview work; another session
+            // or external file edit may have changed them while it was decoding.
+            if(!await refreshObjects(id)||!current(id))return;
             if (!current(id)) return;
-            const handle = env.Images.FromEncoded(new Uint8Array(preview.encoded));
+            const handle = cached?cached.handle:env.Images.FromEncoded(new Uint8Array(preview.encoded));
             if (!handle) throw new Error('Host refused preview image.');
-            env.selected.put(record.image_id,handle,preview.width*preview.height*4);
-            state().image = { phase: 'loading', record, preview: { width: preview.width, height: preview.height }, handle, objects: [] };
-            fire(); await refreshObjects(id);
+            if(!cached)env.selected.put(cacheKey,handle,preview.width*preview.height*4,{width:preview.width,height:preview.height});
+            state().image = {...state().image,phase:'loading',record,preview:{width:preview.width,height:preview.height},handle};
             if (current(id)) { state().image={...state().image,phase:'ready'}; fire(); await settle(); }
-        } catch (error) { if (current(id)) { state().image = { phase: 'error', record, message: String(error.message) }; fire(); } }
+        } catch (error) { if (current(id)) { if(env.selected.drop)env.selected.drop(cacheKey);state().image = { phase: 'error', record, message: String(error.message) }; fire(); } }
     }
     async function open(create, chosen) {
         if(env.canWrite&&!env.canWrite()){message(t('workspace.offline'));return;}
@@ -310,6 +325,15 @@ exports.create = function (env) {
             await select(target,true);
         },
         editView(change, automatic = false) { if(blocked())return;if(!automatic)api.takeover(); model.touch(state());state().interaction={phase:'idle',selected:state().interaction.selected};state().pointer=null;change();fire();return settle(); },
+        wheelZoom(event) {
+            if(state().image.phase!=='ready'||!Number.isFinite(event.dy)||!event.dy)return;
+            const viewport=require('./viewport');
+            // Deltas are logical points (including precise trackpad deltas). Read
+            // current state, not the last rendered closure: several events can
+            // arrive before the next frame. Equal opposite deltas undo exactly.
+            const factor=Math.exp(Math.max(-Math.log(4),Math.min(Math.log(4),-event.dy*Math.log(1.1)/40)));
+            return api.editView(()=>{state().transform={mode:'free',...viewport.zoom(viewport.transform(state(),env.bounds),factor,event.x,event.y)};});
+        },
         // Task8 refresh hook: call only for the matching affected image. No focus, scroll, or viewport follow.
         async externalUpdate(id,result) {
             if(!current(id))return;

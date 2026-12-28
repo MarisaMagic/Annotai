@@ -22,7 +22,7 @@ exports.create=function(env,api,call,gallery,select){
             const browser=state().browser;
             const start=Math.max(0,Math.floor((offset-(browser.base||0))/8)*8);
             state().galleryOffset=(browser.base||0)+start;
-            await gallery(null,false,{images:browser.records.slice(start,start+8),revision:browser.revision,next_cursor:start+8<browser.records.length?'window:'+String(start+8):browser.cursor});
+            await gallery(null,false,{images:browser.records.slice(start,start+8),revision:browser.revision,next_cursor:start+8<browser.records.length?'window:'+String(start+8):browser.cursor},true);
         },
         async refreshBrowser(external=false,minRevision=0){
             const browser=state().browser;

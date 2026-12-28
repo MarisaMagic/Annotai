@@ -10,3 +10,9 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
 image = { version = "=0.25.9", default-features = false, features = ["jpeg", "png"] }
 sha2 = "0.10"
+
+# The launcher intentionally uses the stable debug/ path. Native image decode,
+# resampling and source hashing must still be optimized for interactive browsing.
+# Keep debug information and assertions; do not trade validation/quality for speed.
+[profile.dev]
+opt-level = 2

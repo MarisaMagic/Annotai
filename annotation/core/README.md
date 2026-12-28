@@ -2,6 +2,8 @@
 
 Independent executable/library; no OpenCode/session database dependency. Build and test from the repository root with `scripts/annotation.ps1`. The fixed executable is `.runtime/annotation-core/target/debug/annotai-core.exe` on Windows. Send one UTF-8 protocol-v1 JSON document to stdin, close stdin, read the single stdout response, inspect `ok` and the process status. Existing envelope/ingress behavior is unchanged.
 
+The dev profile uses `opt-level=2` because the launcher runs this fixed debug-path executable for interactive image decoding, resampling and hashing. Debug information, assertions and validation remain enabled; preview quality, limits and database checks are unchanged. Rebuild through `scripts/annotation.ps1 -Action Build` after pulling a profile change.
+
 ## Operations
 
 All payloads are typed and reject unknown fields. Paths are nonempty UTF-8 strings of at most 4096 bytes without control characters. `workspace_root` must already be a directory. `management_directory` is optional/null; its default is `<workspace_root>/.annotai`. Relative management paths resolve against the root; absolute locations are supported. Database filename: `project.sqlite3`.

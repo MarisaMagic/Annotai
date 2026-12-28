@@ -280,7 +280,7 @@ function renderPanel(env) {
 function element(tree,key){if(tree&&tree.props&&tree.props.key===key)return tree;for(const child of Array.isArray(tree.children)?tree.children:[]){const found=element(child,key);if(found)return found;}}
 for(const phase of ['draw','move','resize'])test('production panel wheel callback cancels active '+phase,async()=>{
     const {env,s,calls}=setup();gesture(env,s,phase);
-    const tree=renderPanel(env);element(tree,'annotai-box-canvas').props.onScroll({dy:-1,x:40,y:40});
+    const tree=renderPanel(env);element(tree,'annotai-box-canvas').props.onScroll({dy:-40,x:40,y:40});
     assert.equal(s.transform.scale,1.1);assert.equal(s.interaction.phase,'idle');
     env.actions.pointer('move',{x:70,y:70},s.transform);env.actions.pointer('up',{x:70,y:70},s.transform);await flush();
     assert(!calls.some(c=>c.op==='annotations.apply'));

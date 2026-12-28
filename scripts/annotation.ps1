@@ -7,7 +7,7 @@ if ($Action -in @('TestGui','TestExample')) {
     $root = Split-Path $PSScriptRoot -Parent
     $bun = Join-Path $root '.tools\bun\bun-windows-x64\bun.exe'
     if (-not (Test-Path -LiteralPath $bun -PathType Leaf)) { throw 'Private Bun is missing; PATH fallback is prohibited.' }
-    $modules = if($Action -eq 'TestExample') { @('example.test.js') } else { @('viewport.js','interaction.test.js','bridge.test.js','actions.test.js','recovery.test.js','tools.test.js','workbench.test.js','navigation.test.js','follow.test.js','localization.test.js','project-entry.test.js') }
+    $modules = if($Action -eq 'TestExample') { @('example.test.js') } else { @('viewport.js','interaction.test.js','bridge.test.js','actions.test.js','recovery.test.js','tools.test.js','workbench.test.js','navigation.test.js','follow.test.js','localization.test.js','project-entry.test.js','performance.test.js') }
     foreach ($module in $modules) {
         $file = Join-Path $root "tests\annotation\$module"
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "GUI test module missing: $module" }

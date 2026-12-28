@@ -1,6 +1,5 @@
 const ui = require('@opencode/ui');
 const canvas = require('./canvas');
-const viewport = require('./viewport');
 const model = require('./project_state');
 const presentation = require('./presentation');
 const control = require('./components/controls');
@@ -36,7 +35,7 @@ exports.render = function (env, view, props) {
         ui.frame({key:'annotai-viewport',w:bounds.width,h:bounds.height,pin:{left:14,top:48},clip:7,radius:7,border:'border-weak',borderWidth:1,focusable:true,fill:'#111111',keys:['Escape','Delete','Home','ArrowLeft','ArrowRight','v','h','r','e','0','mod+z'],onKey:e=>env.actions.key(e)},[
             ...(ready?[
                 ui.surface({image:s.image.handle,w:record.raw_width*transform.scale,h:record.raw_height*transform.scale,pin:{left:transform.x,top:transform.y},fit:'fill',label:record.source_path}),
-                ui.canvas({key:'annotai-box-canvas',w:bounds.width,h:bounds.height,pin:{left:0,top:0},viewBox:[bounds.width,bounds.height],shapes:canvas.geometry(visible,s.interaction,transform,s.categories),label:t('canvas.label'),onPointerDown:e=>env.actions.pointer('down',e,transform),onPointerMove:e=>env.actions.pointer('move',e,transform),onPointerUp:e=>env.actions.pointer('up',e,transform),onScroll:e=>env.actions.editView(()=>{s.transform={mode:'free',...viewport.zoom(transform,e.dy>0?.9:1.1,e.x,e.y)};})},
+                ui.canvas({key:'annotai-box-canvas',w:bounds.width,h:bounds.height,pin:{left:0,top:0},viewBox:[bounds.width,bounds.height],shapes:canvas.geometry(visible,s.interaction,transform,s.categories),label:t('canvas.label'),onPointerDown:e=>env.actions.pointer('down',e,transform),onPointerMove:e=>env.actions.pointer('move',e,transform),onPointerUp:e=>env.actions.pointer('up',e,transform),onScroll:e=>env.actions.wheelZoom(e)},
                     presentation.labels(visible,s.categories,s.interaction,transform,bounds,t('object.manual')).map(label=>ui.box({key:'label-'+label.object_id,w:label.width,h:19,pin:{left:label.x,top:label.y},px:4,radius:2,fill:label.color,onPress:()=>env.actions.selectObject(label.object_id),label:label.text},[text(ui,label.text,{size:11,color:'#101818',truncate:true})]))),
             ]:[ui.col({w:'full',h:'full',align:'center',justify:'center',gap:12,pad:28},[
                 text(ui,s.image.message||(s.image.phase==='empty'?t('image.choose'):t('loading')),{wrap:true}),
