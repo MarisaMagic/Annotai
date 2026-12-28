@@ -33,11 +33,19 @@ try {
     Initialize-AnnotaiRuntime -Root $root
     $config = Join-Path $root '.runtime\config\opencode\opencode.json'
     Check (Test-Path -LiteralPath $config) 'clean configuration is created'
+    # Break caught: the Windows folder picker resolves %USERPROFILE%\Desktop
+    # inside the isolated home, then reports Location unavailable if it is absent.
+    $privateDesktop = Join-Path $private.USERPROFILE 'Desktop'
+    Check (Test-Path -LiteralPath $privateDesktop -PathType Container) 'isolated home contains a usable Desktop for native folder pickers'
+    if (Test-Path -LiteralPath $privateDesktop -PathType Container) {
+        [IO.File]::WriteAllText((Join-Path $privateDesktop 'keep.txt'), 'private user file')
+    }
     $settings = Get-Content -LiteralPath $config -Raw | ConvertFrom-Json
     Check ($settings.update -eq 'disable') 'private CLI updates are disabled'
     [IO.File]::WriteAllText($config, '{"update":"disable","username":"my-annotai"}')
     Initialize-AnnotaiRuntime -Root $root
     Check ((Get-Content -LiteralPath $config -Raw | ConvertFrom-Json).username -eq 'my-annotai') 'initialization preserves private user settings'
+    Check ((Test-Path -LiteralPath (Join-Path $privateDesktop 'keep.txt')) -and [IO.File]::ReadAllText((Join-Path $privateDesktop 'keep.txt')) -eq 'private user file') 'reinitialization preserves existing isolated Desktop files'
 
     # Break caught: fallback to official CLI, wrong backend port, or missing explicit server.
     $missingRejected = $false
